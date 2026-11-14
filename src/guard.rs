@@ -1,9 +1,9 @@
-//! The rules: read the Mac, decide what to pause or resume, do it. No UI here.
+//! The rules: read the Mac, decide what to do, do it. No UI here.
 //!
-//! When memory is critical and two or more Gradle builds work at once, the youngest is paused
-//! (SIGSTOP) so the oldest finishes first; it is resumed (SIGCONT) once memory stays OK, or after
-//! a time limit. One build alone is never paused: that frees nothing. Nothing is ever killed, and
-//! the protected processes are never touched.
+//! Builds are never paused on their own: a paused Gradle build holds locks the others need, so
+//! the build slot (gradle/mac-guard-slot.init.gradle) makes heavy builds wait before they start.
+//! The guard wakes Mac apps left stopped, warns when memory or disk run low, and pauses builds
+//! only when asked from the menu. Nothing is ever killed; protected processes are never touched.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -16,19 +16,9 @@ pub const WARN_SWAP_MB: f64 = 1500.0;
 pub const DISK_LOW_GB: f64 = 8.0;
 /// A build using less CPU than this is idle.
 pub const BUSY_CPU: f64 = 30.0;
-/// Memory must stay OK this long before a resume.
-pub const RESUME_AFTER_S: f64 = 15.0;
-/// Resume anyway after this, so a Gradle client does not give up.
-pub const MAX_PAUSE_S: f64 = 300.0;
-pub const REPAUSE_COOLDOWN_S: f64 = 120.0;
 pub const NOTIFY_EVERY_S: f64 = 300.0;
 /// A Mac app stopped this long (not by the guard) is woken: apps should never stay stopped.
 pub const WAKE_AFTER_S: f64 = 20.0;
-/// Below this CPU a running build is waiting, not working.
-pub const IDLE_CPU: f64 = 5.0;
-/// Checks in a row that every running build waits while others are paused: a paused build holds
-/// a lock they need (Gradle's shared caches), so the paused ones are resumed.
-pub const STALL_CHECKS: u32 = 2;
 
 const PROTECTED: &[&str] = &[
     "uitest",
@@ -48,7 +38,6 @@ pub struct Proc {
     pub ppid: i32,
     pub cpu: f64,
     pub rss_mb: f64,
-    pub age_s: f64,
     /// Stopped by a signal (`ps` state T): frozen until someone sends SIGCONT.
     pub stopped: bool,
     pub command: String,
@@ -104,28 +93,22 @@ impl Reading {
     }
 }
 
-/// What the guard paused, and when.
+/// What the guard paused (from the menu), and when; what it noticed.
 #[derive(Default, Debug)]
 pub struct State {
     pub paused: HashMap<i32, f64>,
-    pub resumed: HashMap<i32, f64>,
-    pub ok_since: f64,
     pub notified: HashMap<&'static str, f64>,
     /// Apps seen stopped, and since when.
     pub stopped_since: HashMap<i32, f64>,
-    /// Checks in a row with builds paused and every running build idle.
-    pub stalled: u32,
 }
 
 #[derive(Debug, PartialEq)]
 pub enum Act {
-    Pause(i32, String),
-    Resume(i32, String),
     Notify(&'static str, String),
     Wake(i32, String),
 }
 
-/// The actions for this moment. Updates `s.ok_since` and forgets paused builds that ended.
+/// The actions for this moment. Forgets paused builds that ended.
 pub fn decide(r: Reading, procs: &[Proc], s: &mut State, now: f64) -> Vec<Act> {
     s.paused
         .retain(|pid, _| procs.iter().any(|p| p.pid == *pid));
@@ -149,77 +132,22 @@ pub fn decide(r: Reading, procs: &[Proc], s: &mut State, now: f64) -> Vec<Act> {
             s.stopped_since.remove(&p.pid);
         }
     }
-    let level = r.level();
-    s.ok_since = if level == Level::Ok {
-        if s.ok_since > 0.0 { s.ok_since } else { now }
-    } else {
-        0.0
-    };
-    // resume: paused too long, or memory OK long enough (oldest pause first, one at a time)
-    let mut paused: Vec<(i32, f64)> = s.paused.iter().map(|(p, t)| (*p, *t)).collect();
-    paused.sort_by(|a, b| a.1.total_cmp(&b.1));
-    let woken = acts.len();
-    // a paused build can hold a lock the running ones wait for: then pausing helps nobody
-    let running: Vec<&Proc> = procs
+    // builds are never paused: a paused build holds Gradle locks the others need (seen with
+    // three release builds); the build slot makes them wait before they start instead
+    let busy: Vec<&Proc> = procs
         .iter()
-        .filter(|p| p.is_daemon() && !s.paused.contains_key(&p.pid))
+        .filter(|p| p.is_daemon() && p.cpu >= BUSY_CPU)
         .collect();
-    let stalled =
-        !paused.is_empty() && !running.is_empty() && running.iter().all(|p| p.cpu < IDLE_CPU);
-    s.stalled = if stalled { s.stalled + 1 } else { 0 };
-    if s.stalled >= STALL_CHECKS {
-        s.stalled = 0;
-        for (pid, _) in &paused {
-            acts.push(Act::Resume(
-                *pid,
-                "the running builds wait on it (a shared Gradle lock)".into(),
-            ));
-        }
-        return acts;
-    }
-    for (pid, at) in paused {
-        if now - at >= MAX_PAUSE_S {
-            acts.push(Act::Resume(
-                pid,
-                format!("paused {} s, the limit", (now - at) as u64),
-            ));
-        } else if level == Level::Ok && now - s.ok_since >= RESUME_AFTER_S {
-            acts.push(Act::Resume(pid, "memory is OK again".into()));
-            break;
-        }
-    }
-    if acts.len() > woken {
-        return acts;
-    }
-    let mut busy: Vec<&Proc> = procs
-        .iter()
-        .filter(|p| p.is_daemon() && p.cpu >= BUSY_CPU && !s.paused.contains_key(&p.pid))
-        .collect();
-    busy.sort_by(|a, b| a.age_s.total_cmp(&b.age_s));
-    if level == Level::Critical {
-        if busy.len() >= 2 {
-            // one build stays running: pausing the last one frees nothing
-            let young = busy[0];
-            if now - s.resumed.get(&young.pid).copied().unwrap_or(f64::MIN) >= REPAUSE_COOLDOWN_S {
-                acts.push(Act::Pause(
-                    young.pid,
-                    format!(
-                        "memory critical ({}% free, swap {} MB): the older build finishes first",
-                        r.free_pct, r.swap_free_mb as u64
-                    ),
-                ));
-            }
-        } else if let Some(b) = busy.first()
-            && s.paused.is_empty()
-        {
-            acts.push(Act::Notify(
-                "one-build",
-                format!(
-                    "Memory critical: {}% free, swap {} MB left, one build running ({} MB).",
-                    r.free_pct, r.swap_free_mb as u64, b.rss_mb as u64
-                ),
-            ));
-        }
+    if r.level() == Level::Critical && !busy.is_empty() {
+        acts.push(Act::Notify(
+            "critical",
+            format!(
+                "Memory critical: {}% free, swap {} MB left, {} builds running.",
+                r.free_pct,
+                r.swap_free_mb as u64,
+                busy.len()
+            ),
+        ));
     }
     if r.disk_free_gb < DISK_LOW_GB {
         acts.push(Act::Notify(
@@ -285,22 +213,9 @@ pub fn read_mac() -> Reading {
     }
 }
 
-/// `ps` elapsed time `[[dd-]hh:]mm:ss` in seconds.
-pub fn etime_s(s: &str) -> f64 {
-    let (days, rest) = match s.split_once('-') {
-        Some((d, r)) => (d.parse().unwrap_or(0.0), r),
-        None => (0.0, s),
-    };
-    let mut parts: Vec<f64> = rest.split(':').map(|p| p.parse().unwrap_or(0.0)).collect();
-    while parts.len() < 3 {
-        parts.insert(0, 0.0);
-    }
-    days * 86400.0 + parts[0] * 3600.0 + parts[1] * 60.0 + parts[2]
-}
-
 pub fn processes() -> Vec<Proc> {
     let Ok(out) = Command::new("ps")
-        .args(["-axo", "pid=,ppid=,%cpu=,rss=,etime=,stat=,command="])
+        .args(["-axo", "pid=,ppid=,%cpu=,rss=,stat=,command="])
         .output()
     else {
         return Vec::new();
@@ -313,14 +228,12 @@ pub fn processes() -> Vec<Proc> {
             let ppid = it.next()?.parse().ok()?;
             let cpu = it.next()?.parse().ok()?;
             let rss: f64 = it.next()?.parse().ok()?;
-            let age = etime_s(it.next()?);
             let stopped = it.next()?.starts_with('T');
             Some(Proc {
                 pid,
                 ppid,
                 cpu,
                 rss_mb: rss / 1024.0,
-                age_s: age,
                 stopped,
                 command: it.collect::<Vec<_>>().join(" "),
             })
@@ -405,19 +318,6 @@ pub fn resume_saved() {
 pub fn apply(acts: &[Act], procs: &[Proc], s: &mut State, now: f64) {
     for a in acts {
         match a {
-            Act::Pause(pid, why) => {
-                signal_tree(*pid, libc::SIGSTOP, procs);
-                s.paused.insert(*pid, now);
-                log(&format!("paused {pid}: {why}"));
-                notify(&format!("Paused build {pid}: {why}"));
-            }
-            Act::Resume(pid, why) => {
-                signal_tree(*pid, libc::SIGCONT, procs);
-                s.paused.remove(pid);
-                s.resumed.insert(*pid, now);
-                log(&format!("resumed {pid}: {why}"));
-                notify(&format!("Resumed build {pid}: {why}"));
-            }
             Act::Wake(pid, why) => {
                 signal_tree(*pid, libc::SIGCONT, procs);
                 log(&format!("woke {pid}: {why}"));
@@ -499,13 +399,12 @@ mod tests {
         disk_free_gb: 50.0,
     };
 
-    fn daemon(pid: i32, age: f64, cpu: f64) -> Proc {
+    fn daemon(pid: i32, cpu: f64) -> Proc {
         Proc {
             pid,
             ppid: 1,
             cpu,
             rss_mb: 4000.0,
-            age_s: age,
             stopped: false,
             command: "java -cp gradle.jar org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.14"
                 .into(),
@@ -515,8 +414,6 @@ mod tests {
     fn kinds(acts: &[Act]) -> Vec<String> {
         acts.iter()
             .map(|a| match a {
-                Act::Pause(p, _) => format!("pause {p}"),
-                Act::Resume(p, _) => format!("resume {p}"),
                 Act::Notify(t, _) => format!("notify {t}"),
                 Act::Wake(p, _) => format!("wake {p}"),
             })
@@ -541,92 +438,46 @@ mod tests {
     }
 
     #[test]
-    fn elapsed_times() {
-        assert_eq!(etime_s("05:09"), 309.0);
-        assert_eq!(etime_s("1:00:00"), 3600.0);
-        assert_eq!(
-            etime_s("01-05:41:21"),
-            86400.0 + 5.0 * 3600.0 + 41.0 * 60.0 + 21.0
-        );
+    fn builds_are_never_paused_only_reported() {
+        let two = [daemon(10, 300.0), daemon(20, 300.0)];
+        let acts = decide(CRIT, &two, &mut State::default(), 1000.0);
+        assert_eq!(kinds(&acts), ["notify critical"]);
+        match &acts[0] {
+            Act::Notify(_, text) => assert!(text.ends_with("2 builds running."), "{text}"),
+            _ => unreachable!(),
+        }
     }
 
     #[test]
-    fn two_builds_at_critical_pause_the_younger() {
-        let acts = decide(
-            CRIT,
-            &[daemon(10, 900.0, 300.0), daemon(20, 60.0, 300.0)],
-            &mut State::default(),
-            1000.0,
-        );
-        assert_eq!(kinds(&acts), ["pause 20"]);
-    }
-
-    #[test]
-    fn one_build_is_never_paused_only_reported() {
-        let acts = decide(
-            CRIT,
-            &[daemon(10, 900.0, 300.0)],
-            &mut State::default(),
-            1000.0,
-        );
-        assert_eq!(kinds(&acts), ["notify one-build"]);
-    }
-
-    #[test]
-    fn idle_builds_and_protected_processes_are_left_alone() {
-        let mut uitest = daemon(30, 10.0, 400.0);
+    fn idle_builds_and_protected_processes_are_not_counted() {
+        let mut uitest = daemon(30, 400.0);
         uitest.command = "java -jar uitest.jar GradleDaemon".into();
-        let procs = [daemon(10, 900.0, 300.0), daemon(20, 60.0, 1.0), uitest];
-        assert_eq!(
-            kinds(&decide(CRIT, &procs, &mut State::default(), 1000.0)),
-            ["notify one-build"]
+        let procs = [daemon(10, 300.0), daemon(20, 1.0), uitest];
+        let acts = decide(CRIT, &procs, &mut State::default(), 1000.0);
+        match &acts[..] {
+            [Act::Notify("critical", text)] => {
+                assert!(text.ends_with("1 builds running."), "{text}")
+            }
+            _ => panic!("{acts:?}"),
+        }
+        let idle = [daemon(10, 1.0)];
+        assert!(
+            decide(CRIT, &idle, &mut State::default(), 1000.0).is_empty(),
+            "no build works"
         );
     }
 
     #[test]
     fn nothing_happens_when_memory_is_fine() {
-        let procs = [daemon(10, 900.0, 300.0), daemon(20, 60.0, 300.0)];
+        let procs = [daemon(10, 300.0), daemon(20, 300.0)];
         assert!(decide(OK, &procs, &mut State::default(), 1000.0).is_empty());
-    }
-
-    #[test]
-    fn resume_only_after_memory_stays_ok() {
-        let mut s = State::default();
-        s.paused.insert(20, 1000.0);
-        let procs = [daemon(10, 900.0, 300.0), daemon(20, 60.0, 0.0)];
-        assert!(decide(OK, &procs, &mut s, 1010.0).is_empty(), "OK just now");
-        let acts = decide(OK, &procs, &mut s, 1010.0 + RESUME_AFTER_S);
-        assert_eq!(kinds(&acts), ["resume 20"]);
-    }
-
-    #[test]
-    fn resume_after_the_pause_limit_even_if_memory_is_low() {
-        let mut s = State::default();
-        s.paused.insert(20, 0.0);
-        let procs = [daemon(10, 900.0, 300.0), daemon(20, 60.0, 0.0)];
-        assert_eq!(
-            kinds(&decide(CRIT, &procs, &mut s, MAX_PAUSE_S)),
-            ["resume 20"]
-        );
-    }
-
-    #[test]
-    fn no_repause_right_after_a_resume() {
-        let mut s = State::default();
-        s.resumed.insert(20, 1000.0);
-        let procs = [daemon(10, 900.0, 300.0), daemon(20, 60.0, 300.0)];
-        assert!(decide(CRIT, &procs, &mut s, 1010.0).is_empty());
-        assert_eq!(
-            kinds(&decide(CRIT, &procs, &mut s, 1000.0 + REPAUSE_COOLDOWN_S)),
-            ["pause 20"]
-        );
     }
 
     #[test]
     fn a_paused_build_that_ended_is_forgotten() {
         let mut s = State::default();
         s.paused.insert(20, 1000.0);
-        decide(CRIT, &[daemon(10, 900.0, 300.0)], &mut s, 1001.0);
+        decide(CRIT, &[daemon(10, 300.0)], &mut s, 1001.0);
         assert!(s.paused.is_empty());
     }
 
@@ -645,13 +496,13 @@ mod tests {
 
     #[test]
     fn a_stopped_app_is_woken_after_a_while_but_not_a_paused_build() {
-        let mut app = daemon(40, 999.0, 0.0);
+        let mut app = daemon(40, 0.0);
         app.command = "/Applications/Term.app/Contents/MacOS/Term".into();
         app.stopped = true;
         let mut tool = app.clone();
         tool.pid = 41;
         tool.command = "/usr/bin/python3 tool.py".into();
-        let mut build = daemon(20, 60.0, 0.0);
+        let mut build = daemon(20, 0.0);
         build.stopped = true;
         build.command = "/Applications/Build.app/Contents/MacOS/java GradleDaemon".into();
         let mut s = State::default();
@@ -686,23 +537,6 @@ mod tests {
     }
 
     #[test]
-    fn waking_an_app_does_not_skip_the_build_rule() {
-        let mut app = daemon(40, 999.0, 0.0);
-        app.command = "/Applications/Term.app/Contents/MacOS/Term".into();
-        app.stopped = true;
-        let procs = [app, daemon(10, 900.0, 300.0), daemon(20, 60.0, 300.0)];
-        let mut s = State::default();
-        assert!(
-            decide(OK, &procs, &mut s, 0.0).is_empty(),
-            "app just seen stopped"
-        );
-        assert_eq!(
-            kinds(&decide(CRIT, &procs, &mut s, WAKE_AFTER_S)),
-            ["wake 40", "pause 20"]
-        );
-    }
-
-    #[test]
     fn the_build_slot_line() {
         let dir = std::env::temp_dir().join(format!("mg-slot-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -717,33 +551,8 @@ mod tests {
     }
 
     #[test]
-    fn paused_builds_are_resumed_when_the_running_ones_wait_on_them() {
-        let mut s = State::default();
-        s.paused.insert(20, 1000.0);
-        s.paused.insert(30, 1001.0);
-        let idle = [
-            daemon(10, 900.0, 1.0),
-            daemon(20, 60.0, 0.0),
-            daemon(30, 50.0, 0.0),
-        ];
-        assert!(
-            decide(CRIT, &idle, &mut s, 1003.0).is_empty(),
-            "one idle check is normal"
-        );
-        let acts = decide(CRIT, &idle, &mut s, 1006.0);
-        assert_eq!(kinds(&acts), ["resume 20", "resume 30"]);
-        // the running build working again resets the count
-        let mut s = State::default();
-        s.paused.insert(20, 1000.0);
-        let busy = [daemon(10, 900.0, 300.0), daemon(20, 60.0, 0.0)];
-        decide(CRIT, &idle[..2], &mut s, 1003.0);
-        decide(CRIT, &busy, &mut s, 1006.0);
-        assert!(decide(CRIT, &idle[..2], &mut s, 1009.0).is_empty());
-    }
-
-    #[test]
     fn claude_sessions_are_recognised() {
-        let mut p = daemon(5, 1.0, 0.0);
+        let mut p = daemon(5, 0.0);
         p.command = "/Users/x/.local/bin/claude --settings a.json".into();
         assert!(p.is_claude() && !p.is_build());
         p.command = "claude --continue -n session".into();

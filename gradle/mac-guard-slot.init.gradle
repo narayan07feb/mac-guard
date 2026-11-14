@@ -1,15 +1,17 @@
-// mac-guard build slot: one R8 / release-lint task at a time on this Mac.
+// mac-guard build slot: one heavy Gradle build at a time on this Mac.
 //
-// Those tasks are the memory peaks of an Android build (several GB each). When two builds reach
-// them together the Mac swaps and apps stop responding, so when memory is tight the second one
-// waits here for the first build to end (a file lock in ~/.mac-guard). With room to spare (35%
-// free and 2 GB of swap left) nothing waits. Everything before them runs as usual. The
-// slot is kept until the build ends: R8 runs near the end anyway, and the build service's close
-// is the one hook Gradle always runs, after a failure too (a task's own doLast is not).
+// A heavy build is one asked to release, bundle, install, minify or publish. Two of them at once
+// fill memory (R8 alone takes several GB) and the Mac stops responding; pausing one halfway does
+// not help, because a paused build holds Gradle locks the other needs. So a heavy build waits
+// before its first task until the previous heavy build has ended (a file lock in ~/.mac-guard),
+// however long that is: mac-guard's menu shows who holds the slot and how many wait. A waiting
+// build holds no task locks and answers Gradle's lock requests, so it never blocks the one
+// running. Light builds (compile, unit tests, lint, debug assemble) never wait.
 //
-// Safe by design: any error lets the task run without the slot; a wait ends after 5 minutes;
-// the lock is the OS's, so a build that crashes frees it. Off switch: touch ~/.mac-guard/slot-off
-// (or MAC_GUARD_SLOT=off). Installed by mac-guard's install.sh into ~/.gradle/init.d.
+// The slot is freed when the build ends, after a failure too (the build service's close is the
+// one hook Gradle always runs), and the lock is the OS's, so a build that crashes frees it.
+// Any error lets the build run without the slot. Off switch: touch ~/.mac-guard/slot-off (or
+// MAC_GUARD_SLOT=off). Installed by mac-guard's install.sh into ~/.gradle/init.d.
 
 import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
@@ -22,27 +24,12 @@ import org.gradle.api.services.BuildService
 import org.gradle.api.services.BuildServiceParameters
 
 abstract class MacGuardSlot implements BuildService<BuildServiceParameters.None>, AutoCloseable {
-    static final long WAIT_MS = 5L * 60 * 1000
     private FileChannel channel
     private FileLock lock
 
     static Path dir() { Paths.get(System.getProperty("user.home"), ".mac-guard") }
 
-    // Room for two builds: 35% of memory free and 2 GB of swap left. Unreadable means room.
-    static boolean roomy() {
-        try {
-            def p = new ProcessBuilder("sysctl", "-n", "kern.memorystatus_level", "vm.swapusage").start()
-            def lines = p.inputStream.text.readLines()
-            int free = lines[0].trim().toInteger()
-            def m = lines[1] =~ /free = ([\d.]+)M/
-            double swap = m.find() ? m.group(1).toDouble() : Double.MAX_VALUE
-            return free >= 35 && swap >= 2048
-        } catch (Throwable ignored) {
-            return true
-        }
-    }
-
-    synchronized void take(String task, Logger log) {
+    synchronized void take(String build, Logger log) {
         if (lock != null) return // already held by this build
         Path waiting = null
         try {
@@ -50,29 +37,21 @@ abstract class MacGuardSlot implements BuildService<BuildServiceParameters.None>
             channel = FileChannel.open(dir().resolve("slot.lock"), StandardOpenOption.CREATE, StandardOpenOption.WRITE)
             long start = System.currentTimeMillis()
             while ((lock = channel.tryLock()) == null) {
-                if (roomy()) {
-                    if (waiting != null) log.lifecycle("mac-guard: memory has room now, running $task")
-                    return
-                }
                 if (waiting == null) {
                     String holder = ""
                     try { holder = Files.readString(dir().resolve("slot.holder")).trim() } catch (Exception ignored) {}
-                    log.lifecycle("mac-guard: waiting for the build slot before $task (held by: $holder)")
+                    log.lifecycle("mac-guard: waiting for the build slot (held by $holder)")
                     waiting = dir().resolve("waiting-" + ProcessHandle.current().pid())
-                    Files.writeString(waiting, task)
-                }
-                if (System.currentTimeMillis() - start > WAIT_MS) {
-                    log.lifecycle("mac-guard: waited 5 min, running $task without the slot")
-                    return
+                    Files.writeString(waiting, build)
                 }
                 Thread.sleep(2000)
             }
-            Files.writeString(dir().resolve("slot.holder"), "pid ${ProcessHandle.current().pid()} $task")
+            Files.writeString(dir().resolve("slot.holder"), "pid ${ProcessHandle.current().pid()} $build")
             if (waiting != null) {
                 log.lifecycle("mac-guard: got the build slot after ${(System.currentTimeMillis() - start).intdiv(1000)} s")
             }
         } catch (Throwable e) {
-            log.lifecycle("mac-guard: build slot not available (${e}), running $task without it")
+            log.lifecycle("mac-guard: build slot not available (${e}), running without it")
         } finally {
             if (waiting != null) try { Files.deleteIfExists(waiting) } catch (Exception ignored) {}
         }
@@ -91,22 +70,24 @@ abstract class MacGuardSlot implements BuildService<BuildServiceParameters.None>
 
 class MacGuardTake implements Action<Task> {
     final Provider<MacGuardSlot> slot
-    MacGuardTake(Provider<MacGuardSlot> slot) { this.slot = slot }
-    void execute(Task t) { slot.get().take(t.path, t.logger) }
+    final String build
+    MacGuardTake(Provider<MacGuardSlot> slot, String build) { this.slot = slot; this.build = build }
+    void execute(Task t) { slot.get().take(build, t.logger) }
 }
 
 try {
     boolean off = System.getenv("MAC_GUARD_SLOT") == "off" ||
         Files.exists(MacGuardSlot.dir().resolve("slot-off"))
-    if (!off) {
+    List<String> asked = gradle.startParameter.taskNames
+    boolean heavy = asked.any { it =~ /(?i)release|bundle|install|minify|publish/ }
+    if (!off && heavy) {
         def slot = gradle.sharedServices.registerIfAbsent("macGuardSlot", MacGuardSlot) {}
         gradle.allprojects { p ->
+            String build = "${p.rootProject.name}: ${asked.join(' ')}"
+            // the first task this build runs takes the slot; the rest find it held already
             p.tasks.configureEach { t ->
-                String n = t.name
-                if (n.contains("WithR8") || n.startsWith("minify") || n.startsWith("lintVital")) {
-                    t.usesService(slot)
-                    t.doFirst(new MacGuardTake(slot))
-                }
+                t.usesService(slot)
+                t.doFirst(new MacGuardTake(slot, build))
             }
         }
     }
