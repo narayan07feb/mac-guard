@@ -2,6 +2,7 @@
 //! holds a build), and a guard thread that pauses the youngest Gradle build when memory is
 //! critical and two builds run. `mac-guard status` prints the same in a terminal.
 
+mod clean;
 mod guard;
 
 use guard::{Level, Reading, State};
@@ -326,6 +327,10 @@ fn status() {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("clean") {
+        std::process::exit(clean::run(&args[1..]));
+    }
     if std::env::args().nth(1).as_deref() == Some("status") {
         return status();
     }

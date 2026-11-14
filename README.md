@@ -29,5 +29,8 @@ Open log · Quit (resumes builds first).
     ./install.sh            build, install to ~/Applications, start at every login, add the slot
     ./install.sh --remove   stop it and remove the slot (resumes anything it paused)
     mac-guard status        the same numbers in a terminal
+    mac-guard clean <path>  delete build output or caches safely: waits for the build slot and
+                            until no Gradle daemon works, then deletes; refuses paths outside
+                            the home folder or less than two folders deep (~, ~/.gradle)
 
 Log: `~/Library/Logs/mac-guard.log`. Tests: `cargo test`.

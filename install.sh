@@ -59,7 +59,10 @@ cat > "$PLIST" <<PLIST
 </plist>
 PLIST
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
-# one R8 / release-lint task at a time across all Gradle builds on this Mac
+# `mac-guard status` and `mac-guard clean <paths>` from any terminal or session
+mkdir -p "$HOME/.local/bin"
+ln -sf "$APP/Contents/MacOS/mac-guard" "$HOME/.local/bin/mac-guard"
+# one heavy Gradle build at a time on this Mac
 mkdir -p "$HOME/.gradle/init.d"
 cp gradle/mac-guard-slot.init.gradle "$HOME/.gradle/init.d/"
 echo "installed: $APP, starts at login; log ~/Library/Logs/mac-guard.log"
