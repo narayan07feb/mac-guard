@@ -1,0 +1,357 @@
+//! mac-guard: a menu bar dot that shows whether the Mac has room (green / yellow / red, ⏸ while it
+//! holds a build), and a guard thread that pauses the youngest Gradle build when memory is
+//! critical and two builds run. `mac-guard status` prints the same in a terminal.
+
+mod guard;
+
+use guard::{Level, Reading, State};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use winit::application::ApplicationHandler;
+use winit::event::{StartCause, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::window::WindowId;
+
+const TICK: Duration = Duration::from_secs(3);
+
+fn now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// What the menu shows, made by the guard thread.
+#[derive(Clone, Debug, PartialEq)]
+struct Snapshot {
+    level: Level,
+    /// Memory in use, in steps of 5 %, so the gauge is redrawn only when it moves.
+    used: u8,
+    paused: usize,
+    lines: Vec<String>,
+}
+
+fn snapshot(r: Reading, procs: &[guard::Proc], s: &State) -> Snapshot {
+    let mut lines = vec![format!(
+        "Memory {}% free · swap {:.1} GB free · disk {:.0} GB free",
+        r.free_pct,
+        r.swap_free_mb / 1024.0,
+        r.disk_free_gb
+    )];
+    let mut builds: Vec<&guard::Proc> = procs.iter().filter(|p| p.is_build()).collect();
+    builds.sort_by(|a, b| b.rss_mb.total_cmp(&a.rss_mb));
+    if builds.is_empty() {
+        lines.push("No builds".into());
+    }
+    for p in builds.iter().take(6) {
+        let kind = if p.is_daemon() {
+            "Gradle"
+        } else if p.command.contains("Kotlin") {
+            "Kotlin"
+        } else {
+            "worker"
+        };
+        let mark = if s.paused.contains_key(&p.pid) {
+            "  ⏸ paused"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "{kind} {} · {:.1} GB · CPU {:.0}%{mark}",
+            p.pid,
+            p.rss_mb / 1024.0,
+            p.cpu
+        ));
+    }
+    if let Some(q) = guard::slot_line() {
+        lines.push(q);
+    }
+    let claude: Vec<&guard::Proc> = procs.iter().filter(|p| p.is_claude()).collect();
+    lines.push(format!(
+        "Claude: {} sessions · {:.1} GB",
+        claude.len(),
+        claude.iter().map(|p| p.rss_mb).sum::<f64>() / 1024.0
+    ));
+    Snapshot {
+        level: r.level(),
+        used: (100u32.saturating_sub(r.free_pct) / 5 * 5) as u8,
+        paused: s.paused.len(),
+        lines,
+    }
+}
+
+/// What wakes the menu: a new snapshot from the guard, or a click.
+enum Ev {
+    Snap(Snapshot),
+    Click(MenuEvent),
+}
+
+enum Cmd {
+    WakeApps,
+    PauseBuilds(u64),
+    ResumeAll,
+    Quit,
+}
+
+/// The guard loop: reads the Mac every few seconds, acts, and sends the snapshot to the menu.
+fn guard_thread(proxy: EventLoopProxy<Ev>, cmds: Receiver<Cmd>) {
+    guard::resume_saved();
+    guard::log("started");
+    let mut s = State::default();
+    let mut held_until: Option<(f64, Vec<i32>)> = None;
+    loop {
+        let t = now();
+        let procs = guard::processes();
+        let r = guard::read_mac();
+        let acts = guard::decide(r, &procs, &mut s, t);
+        guard::apply(&acts, &procs, &mut s, t);
+        match cmds.recv_timeout(TICK) {
+            Ok(Cmd::PauseBuilds(secs)) => {
+                let busy: Vec<i32> = procs
+                    .iter()
+                    .filter(|p| p.is_daemon() && p.cpu >= guard::BUSY_CPU)
+                    .map(|p| p.pid)
+                    .collect();
+                for pid in &busy {
+                    guard::signal_tree(*pid, libc::SIGSTOP, &procs);
+                    s.paused.insert(*pid, t);
+                }
+                guard::save_paused(&s);
+                guard::log(&format!("paused {busy:?} by hand for {secs} s"));
+                held_until = Some((t + secs as f64, busy));
+            }
+            Ok(Cmd::WakeApps) => {
+                let n = guard::wake_apps(&s);
+                guard::notify(&format!("Woke {n} stopped app processes"));
+            }
+            Ok(Cmd::ResumeAll) => {
+                guard::resume_all(&mut s, "resumed by hand");
+                held_until = None;
+            }
+            Ok(Cmd::Quit) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                guard::resume_all(&mut s, "guard quit");
+                guard::log("stopped");
+                std::process::exit(0);
+            }
+            Err(_) => {}
+        }
+        if let Some((until, pids)) = &held_until
+            && now() >= *until
+        {
+            let procs = guard::processes();
+            for pid in pids {
+                guard::signal_tree(*pid, libc::SIGCONT, &procs);
+                s.paused.remove(pid);
+            }
+            guard::save_paused(&s);
+            guard::log(&format!("resumed {pids:?}: hand pause over"));
+            held_until = None;
+        }
+        let _ = proxy.send_event(Ev::Snap(snapshot(
+            guard::read_mac(),
+            &guard::processes(),
+            &s,
+        )));
+    }
+}
+
+/// The menu bar gauge: a ring that fills clockwise with memory use (`used`, 0 to 100), coloured
+/// by level, over a faint track; a dot in the middle, or pause bars while a build is held.
+fn gauge(level: Level, used: u8, paused: bool) -> Icon {
+    const N: u32 = 44; // 22 pt menu bar at 2x
+    let (r, g, b) = match level {
+        Level::Ok => (0x30, 0xD1, 0x58),
+        Level::Warn => (0xFF, 0x9F, 0x0A),
+        Level::Critical => (0xFF, 0x45, 0x3A),
+    };
+    let c = N as f32 / 2.0;
+    let fill = used.min(100) as f32 / 100.0 * std::f32::consts::TAU;
+    // what covers a point: (colour, alpha); later layers win
+    let at = |x: f32, y: f32| -> Option<([u8; 3], f32)> {
+        let (dx, dy) = (x - c, y - c);
+        let d = (dx * dx + dy * dy).sqrt();
+        if (13.5..=19.5).contains(&d) {
+            let angle = dx.atan2(-dy).rem_euclid(std::f32::consts::TAU); // 0 at the top, clockwise
+            return Some(if angle <= fill {
+                ([r, g, b], 1.0)
+            } else {
+                ([0x8E, 0x8E, 0x93], 0.45)
+            });
+        }
+        let inside = if paused {
+            // two bars
+            (dy.abs() <= 6.5) && ((-5.5..=-1.5).contains(&dx) || (1.5..=5.5).contains(&dx))
+        } else {
+            d <= 5.0
+        };
+        inside.then_some(([r, g, b], 1.0))
+    };
+    let mut rgba = Vec::with_capacity((N * N * 4) as usize);
+    for y in 0..N {
+        for x in 0..N {
+            // 4x4 samples per pixel for smooth edges
+            let (mut sum, mut col) = (0.0, [0.0f32; 3]);
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let p = (
+                        x as f32 + (sx as f32 + 0.5) / 4.0,
+                        y as f32 + (sy as f32 + 0.5) / 4.0,
+                    );
+                    if let Some((rgb, a)) = at(p.0, p.1) {
+                        sum += a;
+                        for i in 0..3 {
+                            col[i] += rgb[i] as f32 * a;
+                        }
+                    }
+                }
+            }
+            let a = sum / 16.0;
+            let px = |i: usize| if sum > 0.0 { (col[i] / sum) as u8 } else { 0 };
+            rgba.extend([px(0), px(1), px(2), (a * 255.0).round() as u8]);
+        }
+    }
+    Icon::from_rgba(rgba, N, N).expect("icon size")
+}
+
+struct App {
+    tray: Option<TrayIcon>,
+    shown: Option<Snapshot>,
+    cmds: Sender<Cmd>,
+    wake: MenuItem,
+    pause: MenuItem,
+    resume: MenuItem,
+    log: MenuItem,
+    quit: MenuItem,
+}
+
+impl App {
+    fn show(&mut self, snap: Snapshot) {
+        if self.shown.as_ref() == Some(&snap) {
+            return;
+        }
+        let menu = self.menu(&snap);
+        if let Some(t) = &self.tray {
+            let changed = self.shown.as_ref().is_none_or(|s| {
+                s.level != snap.level || s.used != snap.used || s.paused != snap.paused
+            });
+            if changed {
+                let _ = t.set_icon(Some(gauge(snap.level, snap.used, snap.paused > 0)));
+                t.set_title(if snap.paused > 0 {
+                    Some(format!("⏸{}", snap.paused))
+                } else {
+                    None
+                });
+            }
+            t.set_menu(Some(Box::new(menu)));
+            let _ = t.set_tooltip(Some(snap.lines[0].clone()));
+        }
+        self.shown = Some(snap);
+    }
+
+    fn click(&mut self, e: MenuEvent) {
+        let cmd = if e.id == *self.wake.id() {
+            Cmd::WakeApps
+        } else if e.id == *self.pause.id() {
+            Cmd::PauseBuilds(45)
+        } else if e.id == *self.resume.id() {
+            Cmd::ResumeAll
+        } else if e.id == *self.quit.id() {
+            Cmd::Quit
+        } else {
+            if e.id == *self.log.id() {
+                let _ = std::process::Command::new("open")
+                    .args(["-a", "Console", &guard::log_path().to_string_lossy()])
+                    .spawn();
+            }
+            return;
+        };
+        let _ = self.cmds.send(cmd);
+    }
+
+    fn menu(&self, snap: &Snapshot) -> Menu {
+        let menu = Menu::new();
+        for l in &snap.lines {
+            let _ = menu.append(&MenuItem::new(l, false, None));
+        }
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        for i in [&self.wake, &self.pause, &self.resume, &self.log] {
+            let _ = menu.append(i);
+        }
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&self.quit);
+        menu
+    }
+}
+
+impl ApplicationHandler<Ev> for App {
+    fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
+        // on macOS the tray must be made once the event loop runs
+        if cause == StartCause::Init {
+            let snap = Snapshot {
+                level: Level::Ok,
+                used: 0,
+                paused: 0,
+                lines: vec!["Reading the Mac…".into()],
+            };
+            let menu = self.menu(&snap);
+            self.tray = TrayIconBuilder::new()
+                .with_menu(Box::new(menu))
+                .with_icon(gauge(Level::Ok, 0, false))
+                .with_tooltip("mac-guard")
+                .build()
+                .ok();
+        }
+    }
+
+    fn user_event(&mut self, _: &ActiveEventLoop, ev: Ev) {
+        match ev {
+            Ev::Snap(snap) => self.show(snap),
+            Ev::Click(e) => self.click(e),
+        }
+    }
+
+    fn resumed(&mut self, _: &ActiveEventLoop) {}
+
+    fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+}
+
+fn status() {
+    let s = State::default();
+    let snap = snapshot(guard::read_mac(), &guard::processes(), &s);
+    println!("level {:?}", snap.level);
+    for l in snap.lines {
+        println!("{l}");
+    }
+}
+
+fn main() {
+    if std::env::args().nth(1).as_deref() == Some("status") {
+        return status();
+    }
+    let mut builder = EventLoop::<Ev>::with_user_event();
+    {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        builder.with_activation_policy(ActivationPolicy::Accessory); // no Dock icon
+    }
+    let event_loop = builder.build().expect("event loop");
+    let proxy = event_loop.create_proxy();
+    // menu clicks wake the event loop, so they are handled at once
+    let wake = proxy.clone();
+    MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+        let _ = wake.send_event(Ev::Click(e));
+    }));
+    let (tx, rx) = channel();
+    std::thread::spawn(move || guard_thread(proxy, rx));
+    let mut app = App {
+        tray: None,
+        shown: None,
+        cmds: tx,
+        wake: MenuItem::new("Wake frozen apps now", true, None),
+        pause: MenuItem::new("Pause busy builds for 45 s", true, None),
+        resume: MenuItem::new("Resume everything paused", true, None),
+        log: MenuItem::new("Open log", true, None),
+        quit: MenuItem::new("Quit mac-guard (resumes builds)", true, None),
+    };
+    let _ = event_loop.run_app(&mut app);
+}

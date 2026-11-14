@@ -1,0 +1,15 @@
+[package]
+name = "mac-guard"
+version = "0.1.0"
+edition = "2024"
+description = "Keeps the Mac responsive while several Gradle builds run: menu bar status, pauses the youngest build when memory is critical."
+
+[dependencies]
+tray-icon = "0.21"
+winit = "0.30"
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
