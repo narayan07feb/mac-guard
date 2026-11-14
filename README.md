@@ -6,13 +6,26 @@ build at a time, and a guard that wakes frozen apps. One Rust app, about 15 MB o
 **The gauge:** a ring that fills with memory use. Green = fine, amber = getting low, red =
 critical. Click it for memory, swap, disk, the builds, the build slot and the Claude sessions.
 
-**The build slot** (`gradle/mac-guard-slot.init.gradle`, installed into `~/.gradle/init.d`):
-a build asked to release, bundle, install, minify or publish waits before its first task until
-the previous one has ended. Light builds (compile, unit tests, lint, debug assemble) never wait.
-The menu shows who holds the slot and how many wait. A failed or crashed build frees the slot;
-any error lets the build run without it. Off switch: `touch ~/.mac-guard/slot-off`.
-Change the slot script only when no Gradle build runs: builds that start while Gradle compiles
-the new script into its shared cache can fail once (seen in testing).
+**The build queue** (`gradle/mac-guard-slot.init.gradle` in `~/.gradle/init.d`, served by the app
+on `~/.mac-guard/q.sock`): a build asked to release, bundle, install, minify, publish or run
+device tests joins the queue and waits for its turn, before reading its settings (so
+configuration is queued too) or, on a configuration-cache hit, before its first task. It holds
+the slot while its connection is open, so a build that ends, fails or crashes frees it. Order:
+quick builds (2 minutes or less), then `MAC_GUARD_PRIORITY=high`, release/bundle,
+install/device tests, others, low; then the shorter estimate, then arrival; every 15 minutes of
+waiting moves a build up one class. Estimates are the median of the last five runs
+(`~/.mac-guard/history.tsv`). `mac-guard queue` and the menu show the plan with start and end
+times. Light builds (compile, unit tests, lint, debug assemble, IDE sync) never wait. If
+mac-guard is not running, builds run without the queue. Off switch: `touch ~/.mac-guard/slot-off`.
+
+A socket and not files: Gradle counts every file its build logic reads while configuring (even
+through a raw FileChannel or on another thread) as an input of the configuration cache, so queue
+files would throw that cache away after every build. `install.sh` restarts mac-guard and updates
+the script only when no Gradle build runs.
+
+Test: `tests/slot-test.sh` runs real Gradle builds of tiny projects against a headless queue
+(`mac-guard serve`) in a throwaway Gradle home: queued configuration, a light build that does
+not wait, a configuration-cache hit, a failed build freeing the slot, and priority order.
 
 Builds are never paused halfway: a paused Gradle build holds locks the running one needs
 (seen live with three release builds), so waiting before the start is the only safe queue.
@@ -29,6 +42,7 @@ Open log · Quit (resumes builds first).
     ./install.sh            build, install to ~/Applications, start at every login, add the slot
     ./install.sh --remove   stop it and remove the slot (resumes anything it paused)
     mac-guard status        the same numbers in a terminal
+    mac-guard queue         the build plan: who builds now, who is next, estimated times
     mac-guard clean <path>  delete build output or caches safely: waits for the build slot and
                             until no Gradle daemon works, then deletes; refuses paths outside
                             the home folder or less than two folders deep (~, ~/.gradle)

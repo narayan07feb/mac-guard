@@ -332,27 +332,17 @@ pub fn apply(acts: &[Act], procs: &[Proc], s: &mut State, now: f64) {
     save_paused(s);
 }
 
-/// The build slot of the Gradle init script: who holds it, how many builds wait. None when idle.
-pub fn slot_line() -> Option<String> {
-    slot_line_in(&home().join(".mac-guard"))
+/// The build slot's folder, shared with the Gradle init script (`MAC_GUARD_DIR` overrides it).
+pub fn slot_dir() -> PathBuf {
+    std::env::var_os("MAC_GUARD_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".mac-guard"))
 }
 
-fn slot_line_in(dir: &std::path::Path) -> Option<String> {
-    let holder = std::fs::read_to_string(dir.join("slot.holder")).ok();
-    let waiting = std::fs::read_dir(dir)
-        .map(|d| {
-            d.flatten()
-                .filter(|e| e.file_name().to_string_lossy().starts_with("waiting-"))
-                .count()
-        })
-        .unwrap_or(0);
-    match (holder, waiting) {
-        (None, 0) => None,
-        (h, n) => Some(format!(
-            "Build slot: {} · {n} waiting",
-            h.map_or("free".to_string(), |h| h.trim().to_string())
-        )),
-    }
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 /// Sends the continue signal to every stopped Mac app (a running one would ignore it). Builds
@@ -531,20 +521,6 @@ mod tests {
             decide(OK, &[once], &mut s, WAKE_AFTER_S).is_empty(),
             "stopped again just now"
         );
-    }
-
-    #[test]
-    fn the_build_slot_line() {
-        let dir = std::env::temp_dir().join(format!("mg-slot-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        assert_eq!(slot_line_in(&dir), None, "idle");
-        std::fs::write(dir.join("slot.holder"), "pid 7 :app:minifyReleaseWithR8\n").unwrap();
-        std::fs::write(dir.join("waiting-9"), ":app:minifyReleaseWithR8").unwrap();
-        assert_eq!(
-            slot_line_in(&dir).as_deref(),
-            Some("Build slot: pid 7 :app:minifyReleaseWithR8 · 1 waiting")
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

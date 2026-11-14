@@ -1,96 +1,138 @@
-// mac-guard build slot: one heavy Gradle build at a time on this Mac.
+// mac-guard build queue: one heavy Gradle build at a time on this Mac, in priority order.
 //
-// A heavy build is one asked to release, bundle, install, minify or publish. Two of them at once
-// fill memory (R8 alone takes several GB) and the Mac stops responding; pausing one halfway does
-// not help, because a paused build holds Gradle locks the other needs. So a heavy build waits
-// before its first task until the previous heavy build has ended (a file lock in ~/.mac-guard),
-// however long that is: mac-guard's menu shows who holds the slot and how many wait. A waiting
-// build holds no task locks and answers Gradle's lock requests, so it never blocks the one
-// running. Light builds (compile, unit tests, lint, debug assemble) never wait.
+// A heavy build is one asked to release, bundle, install, minify, publish or run device tests.
+// Two at once fill memory (R8 alone takes several GB) and the Mac stops responding; pausing one
+// halfway does not help, because a paused build holds Gradle locks the other needs. So a heavy
+// build joins mac-guard's queue (a Unix socket, ~/.mac-guard/q.sock) and waits for its turn. It
+// holds the slot while its connection stays open, so a build that ends, fails or crashes frees
+// it. mac-guard plans the order (quick builds, then release, install, others; long waits move a
+// build up) and shows it in its menu and with `mac-guard queue`. MAC_GUARD_PRIORITY=high or low
+// moves a build's class.
 //
-// The slot is freed when the build ends, after a failure too (the build service's close is the
-// one hook Gradle always runs), and the lock is the OS's, so a build that crashes frees it.
-// Any error lets the build run without the slot. Off switch: touch ~/.mac-guard/slot-off (or
-// MAC_GUARD_SLOT=off). Installed by mac-guard's install.sh into ~/.gradle/init.d.
+// It waits before reading its settings, so configuration (long and memory-hungry for a big app)
+// is queued too; a configuration-cache hit skips that phase, so then it waits before its first
+// task. Only the root build joins (included builds such as build-logic run inside it). Light
+// builds (compile, unit tests, lint, debug assemble, IDE sync) never wait.
+//
+// A socket and not files: Gradle counts every file its build logic reads while configuring as an
+// input of the configuration cache, and queue state changes after every build. If mac-guard is
+// not running, or anything goes wrong, the build runs without the queue. Off switch: touch
+// ~/.mac-guard/slot-off (or MAC_GUARD_SLOT=off). MAC_GUARD_DIR moves the folder (the tests use it).
+// Installed by mac-guard's install.sh into ~/.gradle/init.d.
 
-import java.nio.channels.FileChannel
-import java.nio.channels.FileLock
+import java.net.StandardProtocolFamily
+import java.net.UnixDomainSocketAddress
+import java.nio.ByteBuffer
+import java.nio.channels.SocketChannel
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
-import java.nio.file.StandardOpenOption
 import org.gradle.api.logging.Logger
 import org.gradle.api.services.BuildService
 import org.gradle.api.services.BuildServiceParameters
 
 abstract class MacGuardSlot implements BuildService<BuildServiceParameters.None>, AutoCloseable {
-    private FileChannel channel
-    private FileLock lock
+    private SocketChannel conn
 
-    static Path dir() { Paths.get(System.getProperty("user.home"), ".mac-guard") }
+    static Path dir() {
+        String d = System.getenv("MAC_GUARD_DIR")
+        d ? Paths.get(d) : Paths.get(System.getProperty("user.home"), ".mac-guard")
+    }
 
-    synchronized void take(String build, Logger log) {
-        if (lock != null) return // already held by this build
-        Path waiting = null
-        try {
-            Files.createDirectories(dir())
-            channel = FileChannel.open(dir().resolve("slot.lock"), StandardOpenOption.CREATE, StandardOpenOption.WRITE)
-            long start = System.currentTimeMillis()
-            while ((lock = channel.tryLock()) == null) {
-                if (waiting == null) {
-                    String holder = ""
-                    try { holder = Files.readString(dir().resolve("slot.holder")).trim() } catch (Exception ignored) {}
-                    log.lifecycle("mac-guard: waiting for the build slot (held by $holder)")
-                    waiting = dir().resolve("waiting-" + ProcessHandle.current().pid())
-                    Files.writeString(waiting, build)
-                }
-                Thread.sleep(2000)
-            }
-            Files.writeString(dir().resolve("slot.holder"), "pid ${ProcessHandle.current().pid()} $build")
-            if (waiting != null) {
-                log.lifecycle("mac-guard: got the build slot after ${(System.currentTimeMillis() - start).intdiv(1000)} s")
-            }
-        } catch (Throwable e) {
-            log.lifecycle("mac-guard: build slot not available (${e}), running without it")
-        } finally {
-            if (waiting != null) try { Files.deleteIfExists(waiting) } catch (Exception ignored) {}
+    // not private: Gradle subclasses build services, and a closure cannot reach a private method
+    String line() {
+        ByteBuffer one = ByteBuffer.allocate(1)
+        StringBuilder sb = new StringBuilder()
+        while (true) {
+            one.clear()
+            if (conn.read(one) < 0) return null
+            char c = (char) one.get(0)
+            if (c == '\n' as char) return sb.toString()
+            sb.append(c)
         }
     }
 
-    private void free() {
-        try { if (lock != null) { Files.deleteIfExists(dir().resolve("slot.holder")); lock.release() } } catch (Throwable ignored) {}
-        try { if (channel != null) channel.close() } catch (Throwable ignored) {}
-        lock = null
-        channel = null
+    synchronized void take(String build, String key, int cls, Logger log) {
+        if (conn != null) return // already holding (or joined) for this build
+        long start = System.currentTimeMillis()
+        try {
+            conn = SocketChannel.open(StandardProtocolFamily.UNIX)
+            conn.connect(UnixDomainSocketAddress.of(dir().resolve("q.sock")))
+            String pid = ProcessHandle.current().pid().toString()
+            conn.write(ByteBuffer.wrap("JOIN cls=$cls pid=$pid key=$key build=$build\n".getBytes(StandardCharsets.UTF_8)))
+            boolean waited = false
+            while (true) {
+                String l = line()
+                if (l == null) {
+                    log.lifecycle("mac-guard: the build queue went away, running now")
+                    break
+                }
+                if (l.startsWith("WAIT")) {
+                    String holder = l.contains("holder=") ? l.substring(l.indexOf("holder=") + 7) : "another build"
+                    log.lifecycle("mac-guard: queued behind $holder; `mac-guard queue` shows the plan")
+                    waited = true
+                }
+                if (l.startsWith("GO")) {
+                    if (waited) log.lifecycle("mac-guard: our turn after ${(System.currentTimeMillis() - start).intdiv(1000)} s")
+                    break
+                }
+            }
+        } catch (Throwable e) {
+            // mac-guard not running (no socket) or any other trouble: never block the build
+            try { conn?.close() } catch (Throwable ignored) {}
+            conn = null
+            if (!(e instanceof IOException)) {
+                log.lifecycle("mac-guard: build queue not available (${e}), running without it")
+            }
+        }
     }
 
-    // end of the build, also after a failure
-    synchronized void close() { free() }
+    // end of the build, also after a failure: closing the connection frees the slot
+    synchronized void close() {
+        try { conn?.close() } catch (Throwable ignored) {}
+        conn = null
+    }
 }
 
 class MacGuardTake implements Action<Task> {
     final Provider<MacGuardSlot> slot
     final String build
-    MacGuardTake(Provider<MacGuardSlot> slot, String build) { this.slot = slot; this.build = build }
-    void execute(Task t) { slot.get().take(build, t.logger) }
+    final String key
+    final int cls
+    MacGuardTake(Provider<MacGuardSlot> slot, String build, String key, int cls) {
+        this.slot = slot; this.build = build; this.key = key; this.cls = cls
+    }
+    void execute(Task t) { slot.get().take(build, key, cls, t.logger) }
 }
 
 try {
     boolean off = System.getenv("MAC_GUARD_SLOT") == "off" ||
         Files.exists(MacGuardSlot.dir().resolve("slot-off"))
     List<String> asked = gradle.startParameter.taskNames
-    boolean heavy = asked.any { it =~ /(?i)release|bundle|install|minify|publish/ }
-    if (!off && heavy) {
+    String all = asked.join(' ')
+    boolean heavy = all =~ /(?i)release|bundle|install|minify|publish|connected|androidtest/
+    if (!off && heavy && gradle.parent == null) {
+        String wanted = System.getenv("MAC_GUARD_PRIORITY")
+        int cls = wanted == "high" ? 1 : wanted == "low" ? 5
+            : all =~ /(?i)release|bundle/ ? 2
+            : all =~ /(?i)install|connected|androidtest/ ? 3 : 4
+        // a temporary checkout (myapp-release.Ab12Cd) keeps its history under one name
+        String project = gradle.startParameter.currentDir.name.replaceAll(/\.[A-Za-z0-9]{6}$/, "")
+        String build = "$project: $all"
+        String key = "$project|$all".replace(' ', '_')
         def slot = gradle.sharedServices.registerIfAbsent("macGuardSlot", MacGuardSlot) {}
+        // queue configuration too: wait before the settings are read
+        gradle.beforeSettings { slot.get().take(build, key, cls, logger) }
+        // a configuration-cache hit skips the hook above: the first task waits instead (a no-op
+        // when the slot is held already)
         gradle.allprojects { p ->
-            String build = "${p.rootProject.name}: ${asked.join(' ')}"
-            // the first task this build runs takes the slot; the rest find it held already
             p.tasks.configureEach { t ->
                 t.usesService(slot)
-                t.doFirst(new MacGuardTake(slot, build))
+                t.doFirst(new MacGuardTake(slot, build, key, cls))
             }
         }
     }
 } catch (Throwable e) {
-    logger.lifecycle("mac-guard: build slot off for this build (${e})")
+    logger.lifecycle("mac-guard: build queue off for this build (${e})")
 }

@@ -4,6 +4,7 @@
 
 mod clean;
 mod guard;
+mod queue;
 
 use guard::{Level, Reading, State};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -65,8 +66,10 @@ fn snapshot(r: Reading, procs: &[guard::Proc], s: &State) -> Snapshot {
             p.cpu
         ));
     }
-    if let Some(q) = guard::slot_line() {
-        lines.push(q);
+    if let Some(plan) =
+        queue::ask_plan(&guard::slot_dir()).filter(|p| !p.starts_with("Build queue: empty"))
+    {
+        lines.extend(plan.lines().map(String::from));
     }
     let claude: Vec<&guard::Proc> = procs.iter().filter(|p| p.is_claude()).collect();
     lines.push(format!(
@@ -328,6 +331,26 @@ fn status() {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("queue") => {
+            match queue::ask_plan(&guard::slot_dir()) {
+                Some(plan) => println!("{plan}"),
+                None => println!("mac-guard is not running: no build queue"),
+            }
+            return;
+        }
+        Some("serve") => {
+            // the queue alone, without the menu bar (tests)
+            let dir = guard::slot_dir();
+            let q = queue::Queue::with_history(dir.join("history.tsv"));
+            if let Err(e) = queue::serve(&dir, std::sync::Arc::new(std::sync::Mutex::new(q))) {
+                eprintln!("cannot serve the build queue: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        _ => {}
+    }
     if args.first().map(String::as_str) == Some("clean") {
         std::process::exit(clean::run(&args[1..]));
     }
@@ -346,6 +369,13 @@ fn main() {
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
         let _ = wake.send_event(Ev::Click(e));
     }));
+    let dir = guard::slot_dir();
+    let q = queue::Queue::with_history(dir.join("history.tsv"));
+    std::thread::spawn(move || {
+        if let Err(e) = queue::serve(&dir, std::sync::Arc::new(std::sync::Mutex::new(q))) {
+            guard::log(&format!("build queue not served: {e}"));
+        }
+    });
     let (tx, rx) = channel();
     std::thread::spawn(move || guard_thread(proxy, rx));
     let mut app = App {

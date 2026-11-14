@@ -1,0 +1,112 @@
+#!/bin/sh
+# Checks the Gradle build slot (gradle/mac-guard-slot.init.gradle) with real Gradle builds of tiny
+# projects, in a throwaway Gradle home and slot folder, so it never touches real builds or caches.
+#   1. two heavy builds: the second waits before its settings until the first has ended
+#   2. a light build during a heavy one runs at once
+#   3. configuration-cache hit: the second waits before its first task
+#   4. a heavy build that fails frees the slot
+#   5. priority: a release build that joins the queue later still goes before a publish build
+# Usage: tests/slot-test.sh   (GRADLE=/path/to/bin/gradle to pick a Gradle; default: newest wrapper)
+set -u
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+INIT="$ROOT/gradle/mac-guard-slot.init.gradle"
+G=${GRADLE:-$(ls -d "$HOME"/.gradle/wrapper/dists/gradle-*-bin/*/gradle-*/bin/gradle 2>/dev/null | sort -V | tail -1)}
+[ -x "$G" ] || { echo "no Gradle found; set GRADLE"; exit 2; }
+T=$(mktemp -d "${TMPDIR:-/tmp}/mac-guard-slot-test.XXXXXX")
+export GRADLE_USER_HOME="$T/gradle-home" MAC_GUARD_DIR="$T/slot"
+# the queue: a headless mac-guard on this test's own socket
+(cd "$ROOT" && cargo build -q) || exit 2
+"$ROOT/target/debug/mac-guard" serve & SERVER=$!
+trap 'kill $SERVER 2>/dev/null' EXIT
+while [ ! -S "$MAC_GUARD_DIR/q.sock" ]; do sleep 0.2; done
+now() { python3 -c 'import time; print(int(time.time() * 1000))'; }
+fails=0
+check() { if [ "$1" = ok ]; then echo "  ok   $2"; else echo "  FAIL $2"; fails=$((fails + 1)); fi; }
+
+project() { # name, task: a settings script that takes 3 s and one task that takes 4 s
+  mkdir -p "$T/$1"
+  cat > "$T/$1/settings.gradle" <<EOF
+rootProject.name = "$1"
+println "SETTINGS \${System.currentTimeMillis()}"
+Thread.sleep(3000)
+EOF
+  cat > "$T/$1/build.gradle" <<EOF
+def fail = providers.gradleProperty("fail").isPresent()
+tasks.register("$2") {
+    doLast {
+        println "START \${System.currentTimeMillis()}"
+        Thread.sleep(4000)
+        if (fail) throw new GradleException("failed on purpose")
+        println "END \${System.currentTimeMillis()}"
+    }
+}
+EOF
+}
+run() { # project, log, extra args...
+  p=$1; log=$2; shift 2
+  "$G" -p "$T/$p" --no-daemon -I "$INIT" -Dorg.gradle.jvmargs=-Xmx256m "$@" > "$T/$log" 2>&1
+  echo "EXIT $? $(now)" >> "$T/$log"
+}
+at() { grep -m1 "^$2 " "$T/$1" | awk '{print $2}'; }   # log, marker -> ms
+code() { grep "^EXIT" "$T/$1" | awk '{print $2}'; }
+first() { s=$(at "$1" SETTINGS); [ -n "$s" ] && echo "$s" || at "$1" START; }
+last() { e=$(at "$1" END); [ -n "$e" ] && echo "$e" || at "$1" START; }  # a failed build has no END
+apart() { # two builds' work never overlaps, whichever went first
+  [ "$(first "$2")" -gt "$(last "$1")" ] || [ "$(first "$1")" -gt "$(last "$2")" ]
+}
+
+project heavy1 assembleRelease
+project heavy2 bundleRelease
+project light compileDebugKotlin
+project lib publishLib
+project app bundleRelease
+echo "Gradle: $G"
+
+echo "1+2. two heavy builds and a light one"
+run heavy1 h1.log assembleRelease & J1=$!; sleep 1
+run heavy2 h2.log bundleRelease & J2=$!; sleep 1
+run light l.log compileDebugKotlin
+wait $J1 $J2
+[ "$(code h1.log)$(code h2.log)$(code l.log)" = 000 ] && r=ok || r=no; check $r "all three succeed"
+apart h1.log h2.log && r=ok || r=no
+check $r "the second heavy build read its settings only after the first ended"
+early=$(at h1.log END); [ "$(at h2.log END)" -lt "$early" ] && early=$(at h2.log END)
+[ "$(at l.log SETTINGS)" -lt "$early" ] && r=ok || r=no
+check $r "the light build did not wait (it began while the first heavy build ran)"
+
+echo "3. configuration-cache hit"
+run heavy1 s1.log assembleRelease --configuration-cache   # store the cache entries
+run heavy2 s2.log bundleRelease --configuration-cache
+run heavy1 c1.log assembleRelease --configuration-cache & J1=$!; sleep 1
+run heavy2 c2.log bundleRelease --configuration-cache
+wait $J1
+grep -q "Reusing configuration cache" "$T/c1.log" && grep -q "Reusing configuration cache" "$T/c2.log" &&
+  ! grep -q "^SETTINGS" "$T/c1.log" "$T/c2.log" && r=ok || r=no
+check $r "both reused their configuration cache (no settings read)"
+apart c1.log c2.log && r=ok || r=no
+check $r "the second started its task only after the first ended"
+
+echo "4. a failed build frees the slot"
+run heavy1 f1.log assembleRelease -Pfail & J1=$!; sleep 1
+run heavy2 f2.log bundleRelease
+wait $J1
+[ "$(code f1.log)" != 0 ] && [ "$(code f2.log)" = 0 ] && r=ok || r=no; check $r "heavy1 failed, heavy2 succeeded"
+apart f1.log f2.log && r=ok || r=no
+check $r "the two did not overlap, failed or not"
+[ "$("$ROOT/target/debug/mac-guard" queue)" = "Build queue: empty" ] && r=ok || r=no
+check $r "nothing is left holding or waiting"
+
+echo "5. priority order"
+run heavy1 p1.log assembleRelease & J1=$!; sleep 2
+run lib p2.log publishLib & J2=$!; sleep 2
+run app p3.log bundleRelease
+wait $J1 $J2
+[ "$(code p1.log)$(code p2.log)$(code p3.log)" = 000 ] && r=ok || r=no; check $r "all three succeed"
+grep -q "mac-guard: queued behind" "$T/p2.log" && grep -q "mac-guard: queued behind" "$T/p3.log" && r=ok || r=no
+check $r "both later builds queued"
+apart p1.log p3.log && apart p3.log p2.log && [ "$(first p3.log)" -lt "$(first p2.log)" ] && r=ok || r=no
+check $r "the release build went before the publish build that queued first"
+grep -q "^heavy1|assembleRelease	" "$MAC_GUARD_DIR/history.tsv" && r=ok || r=no
+check $r "the time each build held the slot is recorded for estimates"
+
+if [ "$fails" = 0 ]; then echo "PASS"; else echo "FAIL ($fails), logs in $T"; exit 1; fi

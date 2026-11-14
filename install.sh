@@ -25,6 +25,11 @@ if [ "$1" = "--remove" ]; then
 fi
 
 cargo build --release
+# restarting mac-guard restarts the build queue: never while a Gradle build runs
+while ps -axo %cpu=,command= | awk '/GradleDaemon/ && $1 > 30 { busy = 1 } END { exit !busy }'; do
+  echo "waiting for running Gradle builds before restarting mac-guard..."
+  sleep 10
+done
 stop
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$HOME/Library/LaunchAgents"
@@ -62,7 +67,12 @@ launchctl bootstrap "gui/$(id -u)" "$PLIST"
 # `mac-guard status` and `mac-guard clean <paths>` from any terminal or session
 mkdir -p "$HOME/.local/bin"
 ln -sf "$APP/Contents/MacOS/mac-guard" "$HOME/.local/bin/mac-guard"
-# one heavy Gradle build at a time on this Mac
+# one heavy Gradle build at a time on this Mac. Replaced only when it changed and no Gradle build
+# runs: a build that starts while Gradle compiles a new init script can fail once.
+SLOT="$HOME/.gradle/init.d/mac-guard-slot.init.gradle"
 mkdir -p "$HOME/.gradle/init.d"
-cp gradle/mac-guard-slot.init.gradle "$HOME/.gradle/init.d/"
+if ! cmp -s gradle/mac-guard-slot.init.gradle "$SLOT"; then
+  cp gradle/mac-guard-slot.init.gradle "$SLOT.new" && mv -f "$SLOT.new" "$SLOT"
+  echo "build slot updated"
+fi
 echo "installed: $APP, starts at login; log ~/Library/Logs/mac-guard.log"
