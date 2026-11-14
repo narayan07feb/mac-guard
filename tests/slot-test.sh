@@ -6,6 +6,8 @@
 #   3. configuration-cache hit: the second waits before its first task
 #   4. a heavy build that fails frees the slot
 #   5. priority: a release build that joins the queue later still goes before a publish build
+#   6. two builds that both store a configuration cache entry do not take turns (Gradle swaps the
+#      configuration phase's services for new ones before the tasks: the slot must survive that)
 # Usage: tests/slot-test.sh   (GRADLE=/path/to/bin/gradle to pick a Gradle; default: newest wrapper)
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -60,6 +62,8 @@ project heavy2 bundleRelease
 project light compileDebugKotlin
 project lib publishLib
 project app bundleRelease
+project store1 assembleRelease
+project store2 bundleRelease
 echo "Gradle: $G"
 
 echo "1+2. two heavy builds and a light one"
@@ -108,5 +112,14 @@ apart p1.log p3.log && apart p3.log p2.log && [ "$(first p3.log)" -lt "$(first p
 check $r "the release build went before the publish build that queued first"
 grep -q "^heavy1|assembleRelease	" "$MAC_GUARD_DIR/history.tsv" && r=ok || r=no
 check $r "the time each build held the slot is recorded for estimates"
+
+echo "6. storing the configuration cache"
+run store1 s6a.log assembleRelease --configuration-cache & J1=$!; sleep 1
+run store2 s6b.log bundleRelease --configuration-cache
+wait $J1
+grep -q "Configuration cache entry stored" "$T/s6a.log" && grep -q "Configuration cache entry stored" "$T/s6b.log" && r=ok || r=no
+check $r "both stored a cache entry"
+apart s6a.log s6b.log && r=ok || r=no
+check $r "one ran from settings to its last task before the other began"
 
 if [ "$fails" = 0 ]; then echo "PASS"; else echo "FAIL ($fails), logs in $T"; exit 1; fi

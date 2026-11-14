@@ -28,20 +28,24 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
+import javax.inject.Inject
+import org.gradle.api.flow.FlowAction
+import org.gradle.api.flow.FlowParameters
+import org.gradle.api.flow.FlowScope
 import org.gradle.api.logging.Logger
-import org.gradle.api.services.BuildService
-import org.gradle.api.services.BuildServiceParameters
 
-abstract class MacGuardSlot implements BuildService<BuildServiceParameters.None>, AutoCloseable {
-    private SocketChannel conn
+// One connection per build JVM, held from the first wait to the end of the build. Not in a build
+// service: with the configuration cache Gradle closes the configuration phase's services and makes
+// new ones for the tasks, which freed the slot between the two phases and let builds take turns.
+class MacGuard {
+    static SocketChannel conn
 
     static Path dir() {
         String d = System.getenv("MAC_GUARD_DIR")
         d ? Paths.get(d) : Paths.get(System.getProperty("user.home"), ".mac-guard")
     }
 
-    // not private: Gradle subclasses build services, and a closure cannot reach a private method
-    String line() {
+    static String line() {
         ByteBuffer one = ByteBuffer.allocate(1)
         StringBuilder sb = new StringBuilder()
         while (true) {
@@ -53,7 +57,7 @@ abstract class MacGuardSlot implements BuildService<BuildServiceParameters.None>
         }
     }
 
-    synchronized void take(String build, String key, int cls, Logger log) {
+    static synchronized void take(String build, String key, int cls, Logger log) {
         if (conn != null) return // already holding (or joined) for this build
         long start = System.currentTimeMillis()
         try {
@@ -80,35 +84,40 @@ abstract class MacGuardSlot implements BuildService<BuildServiceParameters.None>
             }
         } catch (Throwable e) {
             // mac-guard not running (no socket) or any other trouble: never block the build
-            try { conn?.close() } catch (Throwable ignored) {}
-            conn = null
+            release()
             if (!(e instanceof IOException)) {
                 log.lifecycle("mac-guard: build queue not available (${e}), running without it")
             }
         }
     }
 
-    // end of the build, also after a failure: closing the connection frees the slot
-    synchronized void close() {
+    static synchronized void release() {
         try { conn?.close() } catch (Throwable ignored) {}
         conn = null
     }
 }
 
+// Runs once when the build ends, after a failure too: frees the slot for the next build.
+abstract class MacGuardRelease implements FlowAction<FlowParameters.None> {
+    void execute(FlowParameters.None parameters) { MacGuard.release() }
+}
+
+abstract class MacGuardEnd implements Plugin<Gradle> {
+    @Inject abstract FlowScope getFlowScope()
+    void apply(Gradle g) { flowScope.always(MacGuardRelease) {} }
+}
+
 class MacGuardTake implements Action<Task> {
-    final Provider<MacGuardSlot> slot
     final String build
     final String key
     final int cls
-    MacGuardTake(Provider<MacGuardSlot> slot, String build, String key, int cls) {
-        this.slot = slot; this.build = build; this.key = key; this.cls = cls
-    }
-    void execute(Task t) { slot.get().take(build, key, cls, t.logger) }
+    MacGuardTake(String build, String key, int cls) { this.build = build; this.key = key; this.cls = cls }
+    void execute(Task t) { MacGuard.take(build, key, cls, t.logger) }
 }
 
 try {
     boolean off = System.getenv("MAC_GUARD_SLOT") == "off" ||
-        Files.exists(MacGuardSlot.dir().resolve("slot-off"))
+        Files.exists(MacGuard.dir().resolve("slot-off"))
     List<String> asked = gradle.startParameter.taskNames
     String all = asked.join(' ')
     boolean heavy = all =~ /(?i)release|bundle|install|minify|publish|connected|androidtest/
@@ -121,16 +130,13 @@ try {
         String project = gradle.startParameter.currentDir.name.replaceAll(/\.[A-Za-z0-9]{6}$/, "")
         String build = "$project: $all"
         String key = "$project|$all".replace(' ', '_')
-        def slot = gradle.sharedServices.registerIfAbsent("macGuardSlot", MacGuardSlot) {}
+        gradle.pluginManager.apply(MacGuardEnd)
         // queue configuration too: wait before the settings are read
-        gradle.beforeSettings { slot.get().take(build, key, cls, logger) }
+        gradle.beforeSettings { MacGuard.take(build, key, cls, logger) }
         // a configuration-cache hit skips the hook above: the first task waits instead (a no-op
         // when the slot is held already)
         gradle.allprojects { p ->
-            p.tasks.configureEach { t ->
-                t.usesService(slot)
-                t.doFirst(new MacGuardTake(slot, build, key, cls))
-            }
+            p.tasks.configureEach { t -> t.doFirst(new MacGuardTake(build, key, cls)) }
         }
     }
 } catch (Throwable e) {
