@@ -21,7 +21,7 @@ Builds are never paused halfway: a paused Gradle build holds locks the running o
 - A Mac app stopped for 20 s (it looks "not responding"): it sends it the continue signal.
 - Memory critical while builds run, or disk under 8 GB free: a notification.
 
-It never kills a process. Never touched: UI-test, log_watch, adb, system processes.
+It never kills a process. Never touched: system processes (WindowServer, launchd, loginwindow).
 
 **Menu:** Wake frozen apps now · Pause busy builds for 45 s · Resume everything paused ·
 Open log · Quit (resumes builds first).

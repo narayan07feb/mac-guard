@@ -20,11 +20,8 @@ pub const NOTIFY_EVERY_S: f64 = 300.0;
 /// A Mac app stopped this long (not by the guard) is woken: apps should never stay stopped.
 pub const WAKE_AFTER_S: f64 = 20.0;
 
+/// System processes and the guard itself.
 const PROTECTED: &[&str] = &[
-    "uitest",
-    "log_watch",
-    " adb ",
-    "/adb ",
     "WindowServer",
     "launchd",
     "kernel_task",
@@ -450,9 +447,9 @@ mod tests {
 
     #[test]
     fn idle_builds_and_protected_processes_are_not_counted() {
-        let mut uitest = daemon(30, 400.0);
-        uitest.command = "java -jar uitest.jar GradleDaemon".into();
-        let procs = [daemon(10, 300.0), daemon(20, 1.0), uitest];
+        let mut system = daemon(30, 400.0);
+        system.command = "/usr/libexec/launchd GradleDaemon".into();
+        let procs = [daemon(10, 300.0), daemon(20, 1.0), system];
         let acts = decide(CRIT, &procs, &mut State::default(), 1000.0);
         match &acts[..] {
             [Act::Notify("critical", text)] => {
