@@ -24,6 +24,11 @@ pub const REPAUSE_COOLDOWN_S: f64 = 120.0;
 pub const NOTIFY_EVERY_S: f64 = 300.0;
 /// A Mac app stopped this long (not by the guard) is woken: apps should never stay stopped.
 pub const WAKE_AFTER_S: f64 = 20.0;
+/// Below this CPU a running build is waiting, not working.
+pub const IDLE_CPU: f64 = 5.0;
+/// Checks in a row that every running build waits while others are paused: a paused build holds
+/// a lock they need (Gradle's shared caches), so the paused ones are resumed.
+pub const STALL_CHECKS: u32 = 2;
 
 const PROTECTED: &[&str] = &[
     "uitest",
@@ -108,6 +113,8 @@ pub struct State {
     pub notified: HashMap<&'static str, f64>,
     /// Apps seen stopped, and since when.
     pub stopped_since: HashMap<i32, f64>,
+    /// Checks in a row with builds paused and every running build idle.
+    pub stalled: u32,
 }
 
 #[derive(Debug, PartialEq)]
@@ -152,6 +159,24 @@ pub fn decide(r: Reading, procs: &[Proc], s: &mut State, now: f64) -> Vec<Act> {
     let mut paused: Vec<(i32, f64)> = s.paused.iter().map(|(p, t)| (*p, *t)).collect();
     paused.sort_by(|a, b| a.1.total_cmp(&b.1));
     let woken = acts.len();
+    // a paused build can hold a lock the running ones wait for: then pausing helps nobody
+    let running: Vec<&Proc> = procs
+        .iter()
+        .filter(|p| p.is_daemon() && !s.paused.contains_key(&p.pid))
+        .collect();
+    let stalled =
+        !paused.is_empty() && !running.is_empty() && running.iter().all(|p| p.cpu < IDLE_CPU);
+    s.stalled = if stalled { s.stalled + 1 } else { 0 };
+    if s.stalled >= STALL_CHECKS {
+        s.stalled = 0;
+        for (pid, _) in &paused {
+            acts.push(Act::Resume(
+                *pid,
+                "the running builds wait on it (a shared Gradle lock)".into(),
+            ));
+        }
+        return acts;
+    }
     for (pid, at) in paused {
         if now - at >= MAX_PAUSE_S {
             acts.push(Act::Resume(
@@ -689,6 +714,31 @@ mod tests {
             Some("Build slot: pid 7 :app:minifyReleaseWithR8 · 1 waiting")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paused_builds_are_resumed_when_the_running_ones_wait_on_them() {
+        let mut s = State::default();
+        s.paused.insert(20, 1000.0);
+        s.paused.insert(30, 1001.0);
+        let idle = [
+            daemon(10, 900.0, 1.0),
+            daemon(20, 60.0, 0.0),
+            daemon(30, 50.0, 0.0),
+        ];
+        assert!(
+            decide(CRIT, &idle, &mut s, 1003.0).is_empty(),
+            "one idle check is normal"
+        );
+        let acts = decide(CRIT, &idle, &mut s, 1006.0);
+        assert_eq!(kinds(&acts), ["resume 20", "resume 30"]);
+        // the running build working again resets the count
+        let mut s = State::default();
+        s.paused.insert(20, 1000.0);
+        let busy = [daemon(10, 900.0, 300.0), daemon(20, 60.0, 0.0)];
+        decide(CRIT, &idle[..2], &mut s, 1003.0);
+        decide(CRIT, &busy, &mut s, 1006.0);
+        assert!(decide(CRIT, &idle[..2], &mut s, 1009.0).is_empty());
     }
 
     #[test]
