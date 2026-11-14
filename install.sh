@@ -25,9 +25,21 @@ if [ "$1" = "--remove" ]; then
 fi
 
 cargo build --release
-# restarting mac-guard restarts the build queue: never while a Gradle build runs
-while ps -axo %cpu=,command= | awk '/GradleDaemon/ && $1 > 30 { busy = 1 } END { exit !busy }'; do
-  echo "waiting for running Gradle builds before restarting mac-guard..."
+# restarting mac-guard restarts the build queue: never while a Gradle build runs. A build's CPU
+# can dip for a moment (GC, disk), so it takes three quiet checks in a row, and an empty queue.
+busy() {
+  ps -axo %cpu=,command= | awk '/GradleDaemon/ && $1 > 30 { b = 1 } END { exit !b }' ||
+    "$HOME/.local/bin/mac-guard" queue 2>/dev/null | grep -q "^Building:" ||
+    [ -f "$HOME/.mac-guard/slot.holder" ]
+}
+quiet=0
+while [ "$quiet" -lt 3 ]; do
+  if busy; then
+    quiet=0
+    echo "waiting for running Gradle builds before restarting mac-guard..."
+  else
+    quiet=$((quiet + 1))
+  fi
   sleep 10
 done
 stop
