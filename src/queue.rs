@@ -28,6 +28,8 @@ pub const GATE_FREE_PCT: u32 = 30;
 pub const GATE_SWAP_MB: f64 = 2048.0;
 pub const GATE_DISK_GB: f64 = 20.0;
 pub const GATE_MAX_MS: u64 = 20 * 60 * 1000;
+/// The key `mac-guard clean` joins with (clean.rs).
+pub const CLEAN_KEY: &str = "mac-guard-clean";
 
 #[derive(Debug)]
 pub struct Entry {
@@ -188,18 +190,28 @@ impl Queue {
                 self.held_for = None;
                 return None;
             }
-            if let Err(why) = &room
+            let gated = room.is_err()
                 && self
                     .waiting
                     .iter()
-                    .all(|e| now.saturating_sub(e.since) < GATE_MAX_MS)
-            {
-                self.held_for = Some(why.clone());
+                    .all(|e| now.saturating_sub(e.since) < GATE_MAX_MS);
+            // `mac-guard clean` frees disk and builds nothing: low room must never hold it
+            let clean = self.waiting.iter().any(|e| e.key == CLEAN_KEY);
+            if gated && !clean {
+                self.held_for = room.as_ref().err().cloned();
                 return None;
             }
             self.held_for = None;
             self.waiting.sort_by_key(|e| rank(e, now));
-            let mut e = self.waiting.remove(0);
+            let at = if gated {
+                self.waiting
+                    .iter()
+                    .position(|e| e.key == CLEAN_KEY)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let mut e = self.waiting.remove(at);
             e.since = now;
             let sent = match &mut e.stream {
                 Some(s) => writeln!(s, "GO est={}", e.est).is_ok(),
@@ -480,6 +492,21 @@ mod tests {
             Some(2),
             "20 min waited: starts anyway"
         );
+    }
+
+    #[test]
+    fn a_clean_passes_the_gate_but_a_build_beside_it_still_waits() {
+        let low = || Err::<(), _>("disk 4 GB free (needs 20 GB)".to_string());
+        let mut q = Queue::default();
+        q.join(2, 1, "app|assembleRelease", "release", 0, None);
+        q.join(1, 2, CLEAN_KEY, "mac-guard clean", 1, None);
+        assert_eq!(
+            q.dispatch(2, low()),
+            Some(2),
+            "the clean goes: it frees the disk"
+        );
+        q.leave(2, 3);
+        assert_eq!(q.dispatch(3, low()), None, "the build still waits for room");
     }
 
     #[test]

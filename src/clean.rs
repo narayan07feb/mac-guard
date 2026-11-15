@@ -63,8 +63,9 @@ pub fn run(args: &[String]) -> i32 {
             let mut w = s;
             let _ = writeln!(
                 w,
-                "JOIN cls=1 pid={} key=mac-guard-clean build=mac-guard clean",
-                std::process::id()
+                "JOIN cls=1 pid={} key={} build=mac-guard clean",
+                std::process::id(),
+                crate::queue::CLEAN_KEY
             );
             for l in BufReader::new(s).lines() {
                 let Ok(l) = l else { break };
