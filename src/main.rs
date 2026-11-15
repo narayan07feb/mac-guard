@@ -1,6 +1,7 @@
-//! mac-guard: a menu bar dot that shows whether the Mac has room (green / yellow / red, ⏸ while it
-//! holds a build), and a guard thread that pauses the youngest Gradle build when memory is
-//! critical and two builds run. `mac-guard status` prints the same in a terminal.
+//! mac-guard: a menu bar gauge that shows whether the Mac has room, with memory and swap free
+//! and the builds waiting in the queue next to it; a guard thread that wakes frozen apps and
+//! warns when memory or disk runs low; and the Gradle build queue. `mac-guard status` prints
+//! the same in a terminal.
 
 mod clean;
 mod guard;
@@ -31,7 +32,23 @@ struct Snapshot {
     /// Memory in use, in steps of 5 %, so the gauge is redrawn only when it moves.
     used: u8,
     paused: usize,
+    /// The text next to the gauge, e.g. `27% · 0.9G · 2 waiting`.
+    title: String,
     lines: Vec<String>,
+}
+
+/// Memory free, swap free and, when there are any, the builds waiting in the queue and the
+/// builds paused from the menu: the reason for the gauge's colour at a glance.
+fn title(r: &Reading, plan: &[String], paused: usize) -> String {
+    let mut t = format!("{}% · {:.1}G", r.free_pct, r.swap_free_mb / 1024.0);
+    let waiting = plan.iter().filter(|l| l.starts_with("Next ")).count();
+    if waiting > 0 {
+        t += &format!(" · {waiting} waiting");
+    }
+    if paused > 0 {
+        t += &format!(" · ⏸{paused}");
+    }
+    t
 }
 
 fn snapshot(r: Reading, procs: &[guard::Proc], s: &State) -> Snapshot {
@@ -66,11 +83,11 @@ fn snapshot(r: Reading, procs: &[guard::Proc], s: &State) -> Snapshot {
             p.cpu
         ));
     }
-    if let Some(plan) =
-        queue::ask_plan(&guard::slot_dir()).filter(|p| !p.starts_with("Build queue: empty"))
-    {
-        lines.extend(plan.lines().map(String::from));
-    }
+    let plan: Vec<String> = queue::ask_plan(&guard::slot_dir())
+        .filter(|p| !p.starts_with("Build queue: empty"))
+        .map(|p| p.lines().map(String::from).collect())
+        .unwrap_or_default();
+    lines.extend(plan.iter().cloned());
     let claude: Vec<&guard::Proc> = procs.iter().filter(|p| p.is_claude()).collect();
     lines.push(format!(
         "Claude: {} sessions · {:.1} GB",
@@ -81,6 +98,7 @@ fn snapshot(r: Reading, procs: &[guard::Proc], s: &State) -> Snapshot {
         level: r.level(),
         used: (100u32.saturating_sub(r.free_pct) / 5 * 5) as u8,
         paused: s.paused.len(),
+        title: title(&r, &plan, s.paused.len()),
         lines,
     }
 }
@@ -236,16 +254,14 @@ impl App {
         }
         let menu = self.menu(&snap);
         if let Some(t) = &self.tray {
-            let changed = self.shown.as_ref().is_none_or(|s| {
+            let old = self.shown.as_ref();
+            if old.is_none_or(|s| {
                 s.level != snap.level || s.used != snap.used || s.paused != snap.paused
-            });
-            if changed {
+            }) {
                 let _ = t.set_icon(Some(gauge(snap.level, snap.used, snap.paused > 0)));
-                t.set_title(if snap.paused > 0 {
-                    Some(format!("⏸{}", snap.paused))
-                } else {
-                    None
-                });
+            }
+            if old.is_none_or(|s| s.title != snap.title) {
+                t.set_title(Some(&snap.title));
             }
             t.set_menu(Some(Box::new(menu)));
             let _ = t.set_tooltip(Some(snap.lines[0].clone()));
@@ -296,6 +312,7 @@ impl ApplicationHandler<Ev> for App {
                 level: Level::Ok,
                 used: 0,
                 paused: 0,
+                title: String::new(),
                 lines: vec!["Reading the Mac…".into()],
             };
             let menu = self.menu(&snap);
@@ -389,4 +406,26 @@ fn main() {
         quit: MenuItem::new("Quit mac-guard (resumes builds)", true, None),
     };
     let _ = event_loop.run_app(&mut app);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_shows_memory_swap_and_waiting_builds() {
+        let r = Reading {
+            free_pct: 27,
+            swap_free_mb: 921.6,
+            disk_free_gb: 16.0,
+        };
+        assert_eq!(title(&r, &[], 0), "27% · 0.9G");
+        let plan = [
+            "Building: app: assembleRelease · pid 1 · ends ~17:10".to_string(),
+            "Next 1: app: bundleRelease · starts ~17:10 · ~11 min".to_string(),
+            "Next 2: app: installRelease · starts ~17:21 · ~4 min".to_string(),
+        ];
+        assert_eq!(title(&r, &plan, 0), "27% · 0.9G · 2 waiting");
+        assert_eq!(title(&r, &plan[..1], 1), "27% · 0.9G · ⏸1");
+    }
 }
