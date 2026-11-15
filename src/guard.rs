@@ -17,6 +17,9 @@ pub const DISK_LOW_GB: f64 = 20.0; // macOS grows swap on this disk: warn while 
 /// A build using less CPU than this is idle.
 pub const BUSY_CPU: f64 = 30.0;
 pub const NOTIFY_EVERY_S: f64 = 300.0;
+/// Low disk stays low for hours: warn again only after an hour, or when 1 GB more is gone.
+pub const DISK_WARN_EVERY_S: f64 = 3600.0;
+pub const DISK_WARN_DROP_GB: f64 = 1.0;
 /// A Mac app stopped this long (not by the guard) is woken: apps should never stay stopped.
 pub const WAKE_AFTER_S: f64 = 20.0;
 
@@ -97,6 +100,8 @@ pub struct State {
     pub notified: HashMap<&'static str, f64>,
     /// Apps seen stopped, and since when.
     pub stopped_since: HashMap<i32, f64>,
+    /// The last low-disk warning: when, and the GB free then.
+    pub disk_warned: Option<(f64, f64)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -146,7 +151,13 @@ pub fn decide(r: Reading, procs: &[Proc], s: &mut State, now: f64) -> Vec<Act> {
             ),
         ));
     }
-    if r.disk_free_gb < DISK_LOW_GB {
+    let again = s.disk_warned.is_none_or(|(at, gb)| {
+        now - at >= DISK_WARN_EVERY_S || gb - r.disk_free_gb >= DISK_WARN_DROP_GB
+    });
+    if r.disk_free_gb >= DISK_LOW_GB {
+        s.disk_warned = None; // the disk recovered: the next low reading warns at once
+    } else if again {
+        s.disk_warned = Some((now, r.disk_free_gb));
         acts.push(Act::Notify(
             "disk",
             format!("Disk almost full: {:.1} GB free.", r.disk_free_gb),
@@ -466,6 +477,29 @@ mod tests {
         s.paused.insert(20, 1000.0);
         decide(CRIT, &[daemon(10, 300.0)], &mut s, 1001.0);
         assert!(s.paused.is_empty());
+    }
+
+    #[test]
+    fn low_disk_warns_once_an_hour_or_when_1_gb_more_is_gone() {
+        let at = |gb| Reading {
+            free_pct: 45,
+            swap_free_mb: 4000.0,
+            disk_free_gb: gb,
+        };
+        let mut s = State::default();
+        let mut warns = |gb, t| kinds(&decide(at(gb), &[], &mut s, t)).len();
+        assert_eq!(warns(14.0, 0.0), 1);
+        assert_eq!(warns(13.9, 300.0), 0, "5 min later, 0.1 GB less: quiet");
+        assert_eq!(warns(13.1, 600.0), 0, "0.9 GB less: quiet");
+        assert_eq!(warns(13.0, 900.0), 1, "1 GB less: warn");
+        assert_eq!(warns(13.0, 900.0 + 3599.0), 0);
+        assert_eq!(warns(13.0, 900.0 + 3600.0), 1, "an hour later: warn");
+        assert_eq!(warns(25.0, 5000.0), 0, "recovered");
+        assert_eq!(
+            warns(19.0, 5001.0),
+            1,
+            "low again after it recovered: warn at once"
+        );
     }
 
     #[test]
