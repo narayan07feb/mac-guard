@@ -18,7 +18,7 @@ install/device tests, others, low; then the shorter estimate, then arrival; ever
 waiting moves a build up one class. Estimates are the median of the last five runs
 (`~/.mac-guard/history.tsv`). `mac-guard queue` and the menu show the plan with start and end
 times. Light builds (compile, unit tests, lint, debug assemble, IDE sync) never wait. Memory gate: the
-next build takes a free slot only while the Mac has 30% memory, 2 GB swap and 20 GB disk free
+next build takes a free slot only while the Mac has 30% memory, 0.7 GB swap and 20 GB disk free
 (the plan shows "Waiting for room: ..."); after 20 minutes of waiting it starts anyway. A
 running build is never paused or stopped by it. If
 mac-guard is not running, builds run without the queue. Off switch: `touch ~/.mac-guard/slot-off`.

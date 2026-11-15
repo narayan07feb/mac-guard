@@ -12,7 +12,7 @@
 //! else 10 / 4 / 5 minutes by class; an estimate of 2 minutes or less makes a build quick.
 //!
 //! Memory gate: the next build takes a free slot only while the Mac has room (30 % memory free,
-//! 2 GB swap free, 20 GB disk free), so it does not start into a Mac that is about to hang. A
+//! 0.7 GB swap free, 20 GB disk free), so it does not start into a Mac that is about to hang. A
 //! build that waited 20 minutes starts anyway, so nobody waits forever. A running build is never
 //! paused or stopped; light builds never join the queue at all.
 
@@ -25,7 +25,8 @@ use std::sync::{Arc, Mutex};
 pub const QUICK_S: u64 = 120;
 pub const AGE_STEP_MS: u64 = 15 * 60 * 1000;
 pub const GATE_FREE_PCT: u32 = 30;
-pub const GATE_SWAP_MB: f64 = 2048.0;
+/// The guard's "critical" swap line: macOS grows swap as needed, so "free" swap stays low on a healthy Mac.
+pub const GATE_SWAP_MB: f64 = crate::guard::CRITICAL_SWAP_MB;
 pub const GATE_DISK_GB: f64 = 20.0;
 pub const GATE_MAX_MS: u64 = 20 * 60 * 1000;
 /// The key `mac-guard clean` joins with (clean.rs).
@@ -69,7 +70,7 @@ pub fn room_in(r: &crate::guard::Reading) -> Result<(), String> {
     }
     if r.swap_free_mb < GATE_SWAP_MB {
         short.push(format!(
-            "swap {:.1} GB free (needs 2 GB)",
+            "swap {:.1} GB free (needs 0.7 GB)",
             r.swap_free_mb / 1024.0
         ));
     }
@@ -516,14 +517,14 @@ mod tests {
             swap_free_mb,
             disk_free_gb,
         };
-        assert_eq!(room_in(&r(30, 2048.0, 20.0)), Ok(()));
+        assert_eq!(room_in(&r(30, 700.0, 20.0)), Ok(()));
         assert_eq!(
-            room_in(&r(29, 2048.0, 20.0)),
+            room_in(&r(29, 700.0, 20.0)),
             Err("memory 29% free (needs 30%)".into())
         );
         assert_eq!(
-            room_in(&r(73, 1100.0, 14.0)),
-            Err("swap 1.1 GB free (needs 2 GB), disk 14 GB free (needs 20 GB)".into())
+            room_in(&r(73, 600.0, 14.0)),
+            Err("swap 0.6 GB free (needs 0.7 GB), disk 14 GB free (needs 20 GB)".into())
         );
     }
 
