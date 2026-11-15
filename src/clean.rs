@@ -61,11 +61,18 @@ pub fn run(args: &[String]) -> i32 {
     match &slot {
         Some(s) => {
             let mut w = s;
-            let _ = writeln!(w, "JOIN cls=1 pid={} key=mac-guard-clean build=mac-guard clean", std::process::id());
+            let _ = writeln!(
+                w,
+                "JOIN cls=1 pid={} key=mac-guard-clean build=mac-guard clean",
+                std::process::id()
+            );
             for l in BufReader::new(s).lines() {
                 let Ok(l) = l else { break };
                 if l.starts_with("WAIT") {
-                    println!("waiting for the build queue ({})", l.trim_start_matches("WAIT "));
+                    println!(
+                        "waiting for the build queue ({})",
+                        l.trim_start_matches("WAIT ")
+                    );
                 }
                 if l.starts_with("GO") {
                     break;

@@ -13,7 +13,7 @@ pub const CRITICAL_FREE: u32 = 12;
 pub const WARN_FREE: u32 = 20;
 pub const CRITICAL_SWAP_MB: f64 = 700.0;
 pub const WARN_SWAP_MB: f64 = 1500.0;
-pub const DISK_LOW_GB: f64 = 20.0;  // macOS grows swap on this disk: warn while it still can
+pub const DISK_LOW_GB: f64 = 20.0; // macOS grows swap on this disk: warn while it still can
 /// A build using less CPU than this is idle.
 pub const BUSY_CPU: f64 = 30.0;
 pub const NOTIFY_EVERY_S: f64 = 300.0;

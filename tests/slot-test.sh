@@ -8,6 +8,9 @@
 #   5. priority: a release build that joins the queue later still goes before a publish build
 #   6. two builds that both store a configuration cache entry do not take turns (Gradle swaps the
 #      configuration phase's services for new ones before the tasks: the slot must survive that)
+#   7. only a task's own name counts (compileDebugAndroidTestKotlin, bundleBench stay light)
+#   8. memory gate: a heavy build waits for room before it starts, a light one never waits
+#      (MAC_GUARD_ROOM_FILE stands in for this Mac's memory, so real memory never blocks the test)
 # Usage: tests/slot-test.sh   (GRADLE=/path/to/bin/gradle to pick a Gradle; default: newest wrapper)
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -15,7 +18,8 @@ INIT="$ROOT/gradle/mac-guard-slot.init.gradle"
 G=${GRADLE:-$(ls -d "$HOME"/.gradle/wrapper/dists/gradle-*-bin/*/gradle-*/bin/gradle 2>/dev/null | sort -V | tail -1)}
 [ -x "$G" ] || { echo "no Gradle found; set GRADLE"; exit 2; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/mac-guard-slot-test.XXXXXX")
-export GRADLE_USER_HOME="$T/gradle-home" MAC_GUARD_DIR="$T/slot"
+export GRADLE_USER_HOME="$T/gradle-home" MAC_GUARD_DIR="$T/slot" MAC_GUARD_ROOM_FILE="$T/room"
+: > "$T/room"   # empty: room
 # the queue: a headless mac-guard on this test's own socket
 (cd "$ROOT" && cargo build -q) || exit 2
 "$ROOT/target/debug/mac-guard" serve & SERVER=$!
@@ -142,5 +146,19 @@ early=$(at k1.log END); [ "$(at k2.log END)" -lt "$early" ] && early=$(at k2.log
 check $r "compileDebugAndroidTestKotlin, bundleBench and testReleaseUnitTest did not wait"
 grep -q "^pathrel|bundleRelease	" "$MAC_GUARD_DIR/history.tsv" && r=ok || r=no
 check $r "the history key is the project and the task's own name"
+
+echo "8. memory gate"
+echo "memory 10% free (test)" > "$T/room"
+run heavy1 g1.log assembleRelease & J1=$!; sleep 6
+run light g2.log compileDebugKotlin
+opened=$(now); : > "$T/room"
+wait $J1
+[ "$(code g1.log)$(code g2.log)" = 00 ] && r=ok || r=no; check $r "both succeed"
+grep -q "mac-guard: queued behind low room (memory 10% free (test))" "$T/g1.log" && r=ok || r=no
+check $r "the heavy build said it waits for room"
+[ "$(at g1.log SETTINGS)" -gt "$opened" ] && r=ok || r=no
+check $r "the heavy build read its settings only after the room came back"
+[ "$(at g2.log SETTINGS)" -lt "$opened" ] && r=ok || r=no
+check $r "the light build did not wait for room"
 
 if [ "$fails" = 0 ]; then echo "PASS"; else echo "FAIL ($fails), logs in $T"; exit 1; fi

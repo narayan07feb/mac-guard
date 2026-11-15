@@ -360,7 +360,11 @@ fn main() {
             // the queue alone, without the menu bar (tests)
             let dir = guard::slot_dir();
             let q = queue::Queue::with_history(dir.join("history.tsv"));
-            if let Err(e) = queue::serve(&dir, std::sync::Arc::new(std::sync::Mutex::new(q))) {
+            if let Err(e) = queue::serve(
+                &dir,
+                std::sync::Arc::new(std::sync::Mutex::new(q)),
+                queue::room,
+            ) {
                 eprintln!("cannot serve the build queue: {e}");
                 std::process::exit(1);
             }
@@ -389,7 +393,11 @@ fn main() {
     let dir = guard::slot_dir();
     let q = queue::Queue::with_history(dir.join("history.tsv"));
     std::thread::spawn(move || {
-        if let Err(e) = queue::serve(&dir, std::sync::Arc::new(std::sync::Mutex::new(q))) {
+        if let Err(e) = queue::serve(
+            &dir,
+            std::sync::Arc::new(std::sync::Mutex::new(q)),
+            queue::room,
+        ) {
             guard::log(&format!("build queue not served: {e}"));
         }
     });

@@ -17,7 +17,10 @@ quick builds (2 minutes or less), then `MAC_GUARD_PRIORITY=high`, release/bundle
 install/device tests, others, low; then the shorter estimate, then arrival; every 15 minutes of
 waiting moves a build up one class. Estimates are the median of the last five runs
 (`~/.mac-guard/history.tsv`). `mac-guard queue` and the menu show the plan with start and end
-times. Light builds (compile, unit tests, lint, debug assemble, IDE sync) never wait. If
+times. Light builds (compile, unit tests, lint, debug assemble, IDE sync) never wait. Memory gate: the
+next build takes a free slot only while the Mac has 30% memory, 2 GB swap and 20 GB disk free
+(the plan shows "Waiting for room: ..."); after 20 minutes of waiting it starts anyway. A
+running build is never paused or stopped by it. If
 mac-guard is not running, builds run without the queue. Off switch: `touch ~/.mac-guard/slot-off`.
 
 A socket and not files: Gradle counts every file its build logic reads while configuring (even
@@ -27,7 +30,8 @@ the script only when no Gradle build runs.
 
 Test: `tests/slot-test.sh` runs real Gradle builds of tiny projects against a headless queue
 (`mac-guard serve`) in a throwaway Gradle home: queued configuration, a light build that does
-not wait, a configuration-cache hit, a failed build freeing the slot, and priority order.
+not wait, a configuration-cache hit, a failed build freeing the slot, priority order, task names and the
+memory gate (with a stand-in memory reading).
 
 Builds are never paused halfway: a paused Gradle build holds locks the running one needs
 (seen live with three release builds), so waiting before the start is the only safe queue.

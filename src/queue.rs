@@ -10,6 +10,11 @@
 //! 15 minutes of waiting moves a build up one), then the shorter estimate, then arrival. The
 //! estimate is the median time the same build held the slot in its last five runs (history.tsv),
 //! else 10 / 4 / 5 minutes by class; an estimate of 2 minutes or less makes a build quick.
+//!
+//! Memory gate: the next build takes a free slot only while the Mac has room (30 % memory free,
+//! 2 GB swap free, 20 GB disk free), so it does not start into a Mac that is about to hang. A
+//! build that waited 20 minutes starts anyway, so nobody waits forever. A running build is never
+//! paused or stopped; light builds never join the queue at all.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -19,6 +24,10 @@ use std::sync::{Arc, Mutex};
 
 pub const QUICK_S: u64 = 120;
 pub const AGE_STEP_MS: u64 = 15 * 60 * 1000;
+pub const GATE_FREE_PCT: u32 = 30;
+pub const GATE_SWAP_MB: f64 = 2048.0;
+pub const GATE_DISK_GB: f64 = 20.0;
+pub const GATE_MAX_MS: u64 = 20 * 60 * 1000;
 
 #[derive(Debug)]
 pub struct Entry {
@@ -43,6 +52,45 @@ pub struct Queue {
     /// key -> seconds it held the slot, oldest first
     pub history: HashMap<String, Vec<u64>>,
     history_file: Option<PathBuf>,
+    /// Why the free slot is not handed on (the memory gate), for the plan.
+    pub held_for: Option<String>,
+}
+
+/// Ok when the Mac has room for a heavy build, else what is short.
+pub fn room_in(r: &crate::guard::Reading) -> Result<(), String> {
+    let mut short = Vec::new();
+    if r.free_pct < GATE_FREE_PCT {
+        short.push(format!(
+            "memory {}% free (needs {GATE_FREE_PCT}%)",
+            r.free_pct
+        ));
+    }
+    if r.swap_free_mb < GATE_SWAP_MB {
+        short.push(format!(
+            "swap {:.1} GB free (needs 2 GB)",
+            r.swap_free_mb / 1024.0
+        ));
+    }
+    if r.disk_free_gb < GATE_DISK_GB {
+        short.push(format!("disk {:.0} GB free (needs 20 GB)", r.disk_free_gb));
+    }
+    if short.is_empty() {
+        Ok(())
+    } else {
+        Err(short.join(", "))
+    }
+}
+
+/// The gate on this Mac. MAC_GUARD_ROOM_FILE (tests) replaces the reading with a file's text:
+/// empty or `ok` means room, anything else is the reason to wait.
+pub fn room() -> Result<(), String> {
+    match std::env::var_os("MAC_GUARD_ROOM_FILE") {
+        Some(f) => match std::fs::read_to_string(f).unwrap_or_default().trim() {
+            "" | "ok" => Ok(()),
+            why => Err(why.to_string()),
+        },
+        None => room_in(&crate::guard::read_mac()),
+    }
 }
 
 fn default_est(cls: u64) -> u64 {
@@ -132,12 +180,24 @@ impl Queue {
         }
     }
 
-    /// When the slot is free, the head of the queue takes it. Returns the id that got `GO`.
-    pub fn dispatch(&mut self, now: u64) -> Option<u64> {
+    /// When the slot is free and the Mac has room (`room`), or a build waited GATE_MAX_MS, the
+    /// head of the queue takes it. Returns the id that got `GO`.
+    pub fn dispatch(&mut self, now: u64, room: Result<(), String>) -> Option<u64> {
         loop {
             if self.holder.is_some() || self.waiting.is_empty() {
+                self.held_for = None;
                 return None;
             }
+            if let Err(why) = &room
+                && self
+                    .waiting
+                    .iter()
+                    .all(|e| now.saturating_sub(e.since) < GATE_MAX_MS)
+            {
+                self.held_for = Some(why.clone());
+                return None;
+            }
+            self.held_for = None;
             self.waiting.sort_by_key(|e| rank(e, now));
             let mut e = self.waiting.remove(0);
             e.since = now;
@@ -170,6 +230,15 @@ impl Queue {
             } else {
                 format!("Building: {} · pid {} · over its estimate", h.build, h.pid)
             });
+        }
+        if let (Some(why), Some(oldest)) =
+            (&self.held_for, self.waiting.iter().map(|e| e.since).min())
+        {
+            at = at.max(oldest + GATE_MAX_MS);
+            lines.push(format!(
+                "Waiting for room: {why} · starts anyway by ~{}",
+                clock(oldest + GATE_MAX_MS)
+            ));
         }
         let mut waiting: Vec<&Entry> = self.waiting.iter().collect();
         waiting.sort_by_key(|e| rank(e, now));
@@ -216,19 +285,33 @@ fn fields(line: &str) -> HashMap<&str, &str> {
 }
 
 /// Serves the queue on `<dir>/q.sock` until the process ends.
-pub fn serve(dir: &Path, q: Arc<Mutex<Queue>>) -> std::io::Result<()> {
+/// `room` is the memory gate: [`room`] on this Mac, a fake in tests.
+pub fn serve(
+    dir: &Path,
+    q: Arc<Mutex<Queue>>,
+    room: fn() -> Result<(), String>,
+) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let path = socket_path(dir);
     let _ = std::fs::remove_file(&path); // left by an earlier run
     let listener = UnixListener::bind(&path)?;
+    // the gate opens without a join or a leave: look again every few seconds
+    let tick = q.clone();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let r = room();
+            tick.lock().unwrap().dispatch(crate::guard::now_ms(), r);
+        }
+    });
     for conn in listener.incoming().flatten() {
         let q = q.clone();
-        std::thread::spawn(move || handle(conn, q));
+        std::thread::spawn(move || handle(conn, q, room));
     }
     Ok(())
 }
 
-fn handle(conn: UnixStream, q: Arc<Mutex<Queue>>) {
+fn handle(conn: UnixStream, q: Arc<Mutex<Queue>>, room: fn() -> Result<(), String>) {
     let Ok(mut out) = conn.try_clone() else {
         return;
     };
@@ -254,6 +337,7 @@ fn handle(conn: UnixStream, q: Arc<Mutex<Queue>>) {
         return;
     }
     let f = fields(first.trim_end());
+    let r = room();
     let id = {
         let mut q = q.lock().unwrap();
         let pos = q.waiting.len() + usize::from(q.holder.is_some());
@@ -268,8 +352,10 @@ fn handle(conn: UnixStream, q: Arc<Mutex<Queue>>) {
         if pos > 0 {
             let ahead = q.holder.as_ref().map_or(String::new(), |h| h.build.clone());
             let _ = writeln!(out, "WAIT ahead={pos} holder={ahead}");
+        } else if let Err(why) = &r {
+            let _ = writeln!(out, "WAIT ahead=0 holder=low room ({why})");
         }
-        q.dispatch(now);
+        q.dispatch(now, r);
         id
     };
     // the build keeps the connection open while it waits and while it holds the slot
@@ -278,10 +364,11 @@ fn handle(conn: UnixStream, q: Arc<Mutex<Queue>>) {
             break;
         }
     }
+    let r = room();
     let mut q = q.lock().unwrap();
     let now = crate::guard::now_ms();
     q.leave(id, now);
-    q.dispatch(now);
+    q.dispatch(now, r);
 }
 
 /// Asks a running mac-guard for the plan.
@@ -305,14 +392,14 @@ mod tests {
         let now = 10_000_000;
         q.join(2, 1, "app|assembleRelease", "first", now, None);
         assert_eq!(
-            q.dispatch(now),
+            q.dispatch(now, Ok(())),
             Some(1),
             "free slot: the first build goes at once"
         );
         q.join(4, 2, "lib|publish", "publish", now + 1, None);
         q.join(2, 3, "app|bundleRelease", "bundle", now + 2, None);
         q.join(3, 4, "app|installDebug", "install (90 s)", now + 3, None);
-        assert_eq!(q.dispatch(now + 4), None, "the slot is held");
+        assert_eq!(q.dispatch(now + 4, Ok(())), None, "the slot is held");
         let order: Vec<&str> = {
             let mut w: Vec<&Entry> = q.waiting.iter().collect();
             w.sort_by_key(|e| rank(e, now + 4));
@@ -326,7 +413,7 @@ mod tests {
             "the held time is recorded"
         );
         assert_eq!(
-            q.dispatch(now + 60_000)
+            q.dispatch(now + 60_000, Ok(()))
                 .map(|_| q.holder.as_ref().unwrap().build.clone())
                 .as_deref(),
             Some("install (90 s)")
@@ -344,7 +431,7 @@ mod tests {
     fn a_waiting_build_that_leaves_is_dropped_and_the_plan_lists_the_rest() {
         let mut q = Queue::default();
         q.join(2, 1, "a", "a: assembleRelease", 0, None);
-        q.dispatch(0);
+        q.dispatch(0, Ok(()));
         let b = q.join(2, 2, "b", "b: bundleRelease", 1, None);
         q.join(3, 3, "c", "c: installDebug", 2, None);
         q.leave(b, 3);
@@ -360,6 +447,56 @@ mod tests {
                 && plan[1].ends_with("~4 min"),
             "{}",
             plan[1]
+        );
+    }
+
+    #[test]
+    fn the_gate_holds_a_free_slot_while_the_mac_is_short_and_gives_up_after_20_minutes() {
+        let low = || Err::<(), _>("memory 25% free (needs 30%)".to_string());
+        let mut q = Queue::default();
+        q.join(2, 1, "app|assembleRelease", "release", 0, None);
+        assert_eq!(
+            q.dispatch(1_000, low()),
+            None,
+            "no room: the free slot is not handed on"
+        );
+        assert!(
+            q.plan(1_000)[0]
+                .starts_with("Waiting for room: memory 25% free (needs 30%) · starts anyway by ~")
+        );
+        assert_eq!(q.dispatch(2_000, Ok(())), Some(1), "room again: it starts");
+        assert!(q.held_for.is_none() && !q.plan(2_000)[0].starts_with("Waiting"));
+        // a running build is never touched by the gate: the next one only waits
+        q.join(2, 2, "app|bundleRelease", "bundle", 3_000, None);
+        q.leave(1, 4_000);
+        assert_eq!(q.dispatch(4_000, low()), None);
+        assert_eq!(
+            q.dispatch(3_000 + GATE_MAX_MS - 1, low()),
+            None,
+            "19:59 waited: still held"
+        );
+        assert_eq!(
+            q.dispatch(3_000 + GATE_MAX_MS, low()),
+            Some(2),
+            "20 min waited: starts anyway"
+        );
+    }
+
+    #[test]
+    fn room_needs_memory_swap_and_disk() {
+        let r = |free_pct, swap_free_mb, disk_free_gb| crate::guard::Reading {
+            free_pct,
+            swap_free_mb,
+            disk_free_gb,
+        };
+        assert_eq!(room_in(&r(30, 2048.0, 20.0)), Ok(()));
+        assert_eq!(
+            room_in(&r(29, 2048.0, 20.0)),
+            Err("memory 29% free (needs 30%)".into())
+        );
+        assert_eq!(
+            room_in(&r(73, 1100.0, 14.0)),
+            Err("swap 1.1 GB free (needs 2 GB), disk 14 GB free (needs 20 GB)".into())
         );
     }
 
@@ -380,7 +517,7 @@ mod tests {
         let q = Arc::new(Mutex::new(Queue::default()));
         let d = dir.clone();
         let q2 = q.clone();
-        std::thread::spawn(move || serve(&d, q2));
+        std::thread::spawn(move || serve(&d, q2, || Ok(())));
         let path = socket_path(&dir);
         for _ in 0..100 {
             if path.exists() {
