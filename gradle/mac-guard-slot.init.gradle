@@ -1,6 +1,8 @@
 // mac-guard build queue: one heavy Gradle build at a time on this Mac, in priority order.
 //
-// A heavy build is one asked to release, bundle, install, minify, publish or run device tests.
+// A heavy build is one that asks for a task (by its own name, not its module) that builds a
+// release (assemble/bundle/package/minify...Release, or plain assemble/bundle/build), installs,
+// runs device tests (connected...) or publishes.
 // Two at once fill memory (R8 alone takes several GB) and the Mac stops responding; pausing one
 // halfway does not help, because a paused build holds Gradle locks the other needs. So a heavy
 // build joins mac-guard's queue (a Unix socket, ~/.mac-guard/q.sock) and waits for its turn. It
@@ -107,6 +109,17 @@ abstract class MacGuardEnd implements Plugin<Gradle> {
     void apply(Gradle g) { flowScope.always(MacGuardRelease) {} }
 }
 
+// The queue class of one task name (its last part): 2 release, 3 device, 4 other heavy work,
+// 9 light (never queued).
+class MacGuardKind {
+    static int cls(String task) {
+        if (task =~ /(?i)^(assemble|bundle|package|minify|install)\w*release/ || task =~ /^(assemble|bundle|build)$/) return 2
+        if (task =~ /^(install|connected)/) return 3
+        if (task =~ /^publish/) return 4
+        9
+    }
+}
+
 class MacGuardTake implements Action<Task> {
     final String build
     final String key
@@ -118,18 +131,22 @@ class MacGuardTake implements Action<Task> {
 try {
     boolean off = System.getenv("MAC_GUARD_SLOT") == "off" ||
         Files.exists(MacGuard.dir().resolve("slot-off"))
-    List<String> asked = gradle.startParameter.taskNames
-    String all = asked.join(' ')
-    boolean heavy = all =~ /(?i)release|bundle|install|minify|publish|connected|androidtest/
-    if (!off && heavy && gradle.parent == null) {
+    // Only the task's own name counts (`:app:compileDebugAndroidTestKotlin` -> the last part),
+    // so a compile or unit-test task whose module or name holds "release" or "androidTest" stays
+    // light. Options such as `--tests *Foo*` are not tasks.
+    List<String> heavyTasks = gradle.startParameter.taskNames
+        .findAll { !it.startsWith('-') }
+        .collect { it.tokenize(':') ? it.tokenize(':').last() : it }
+        .findAll { MacGuardKind.cls(it) < 9 }
+        .unique()
+    if (!off && heavyTasks && gradle.parent == null) {
         String wanted = System.getenv("MAC_GUARD_PRIORITY")
-        int cls = wanted == "high" ? 1 : wanted == "low" ? 5
-            : all =~ /(?i)release|bundle/ ? 2
-            : all =~ /(?i)install|connected|androidtest/ ? 3 : 4
+        int cls = wanted == "high" ? 1 : wanted == "low" ? 5 : heavyTasks.collect { MacGuardKind.cls(it) }.min()
         // a temporary checkout (myapp-release.Ab12Cd) keeps its history under one name
         String project = gradle.startParameter.currentDir.name.replaceAll(/\.[A-Za-z0-9]{6}$/, "")
-        String build = "$project: $all"
-        String key = "$project|$all".replace(' ', '_')
+        String tasks = heavyTasks.join(' ')
+        String build = "$project: $tasks"
+        String key = "$project|$tasks".replace(' ', '_')
         gradle.pluginManager.apply(MacGuardEnd)
         // queue configuration too: wait before the settings are read
         gradle.beforeSettings { MacGuard.take(build, key, cls, logger) }

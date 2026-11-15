@@ -64,6 +64,10 @@ project lib publishLib
 project app bundleRelease
 project store1 assembleRelease
 project store2 bundleRelease
+project androidtest compileDebugAndroidTestKotlin
+project bench bundleBench
+project unitrel testReleaseUnitTest
+project pathrel bundleRelease
 echo "Gradle: $G"
 
 echo "1+2. two heavy builds and a light one"
@@ -121,5 +125,22 @@ grep -q "Configuration cache entry stored" "$T/s6a.log" && grep -q "Configuratio
 check $r "both stored a cache entry"
 apart s6a.log s6b.log && r=ok || r=no
 check $r "one ran from settings to its last task before the other began"
+
+echo "7. only the task's own name counts"
+run heavy1 k1.log assembleRelease & J1=$!; sleep 1
+run pathrel k2.log :bundleRelease & J2=$!; sleep 1
+run androidtest k3.log :compileDebugAndroidTestKotlin & J3=$!
+run bench k4.log bundleBench & J4=$!
+run unitrel k5.log testReleaseUnitTest
+wait $J1 $J2 $J3 $J4
+[ "$(code k1.log)$(code k2.log)$(code k3.log)$(code k4.log)$(code k5.log)" = 00000 ] && r=ok || r=no; check $r "the builds succeed"
+apart k1.log k2.log && r=ok || r=no
+check $r "a heavy task given with its path (:bundleRelease) still queued"
+early=$(at k1.log END); [ "$(at k2.log END)" -lt "$early" ] && early=$(at k2.log END)
+[ "$(at k3.log SETTINGS)" -lt "$early" ] && [ "$(at k4.log SETTINGS)" -lt "$early" ] \
+  && [ "$(at k5.log SETTINGS)" -lt "$early" ] && r=ok || r=no
+check $r "compileDebugAndroidTestKotlin, bundleBench and testReleaseUnitTest did not wait"
+grep -q "^pathrel|bundleRelease	" "$MAC_GUARD_DIR/history.tsv" && r=ok || r=no
+check $r "the history key is the project and the task's own name"
 
 if [ "$fails" = 0 ]; then echo "PASS"; else echo "FAIL ($fails), logs in $T"; exit 1; fi

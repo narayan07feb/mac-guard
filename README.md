@@ -7,8 +7,10 @@ build at a time, and a guard that wakes frozen apps. One Rust app, about 15 MB o
 critical. Click it for memory, swap, disk, the builds, the build slot and the Claude sessions.
 
 **The build queue** (`gradle/mac-guard-slot.init.gradle` in `~/.gradle/init.d`, served by the app
-on `~/.mac-guard/q.sock`): a build asked to release, bundle, install, minify, publish or run
-device tests joins the queue and waits for its turn, before reading its settings (so
+on `~/.mac-guard/q.sock`): a build that asks for a release task (assemble/bundle/package/minify
+...Release, or plain assemble/bundle/build), an install, device tests (connected...) or a
+publish joins the queue (only the task's own name counts, so `:app:compileDebugAndroidTestKotlin`
+or a unit test stays light) and waits for its turn, before reading its settings (so
 configuration is queued too) or, on a configuration-cache hit, before its first task. It holds
 the slot while its connection is open, so a build that ends, fails or crashes frees it. Order:
 quick builds (2 minutes or less), then `MAC_GUARD_PRIORITY=high`, release/bundle,
@@ -32,7 +34,7 @@ Builds are never paused halfway: a paused Gradle build holds locks the running o
 
 **What the guard does on its own (every 3 s):**
 - A Mac app stopped for 20 s (it looks "not responding"): it sends it the continue signal.
-- Memory critical while builds run, or disk under 8 GB free: a notification.
+- Memory critical while builds run, or disk under 20 GB free (swap grows on it): a notification.
 
 It never kills a process. Never touched: system processes (WindowServer, launchd, loginwindow).
 
