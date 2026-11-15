@@ -134,6 +134,7 @@ fn guard_thread(proxy: EventLoopProxy<Ev>, cmds: Receiver<Cmd>) {
         if autoclean::due(r.disk_free_gb, t as u64, autoclean::last_run()) {
             autoclean::start();
         }
+        guard::lower_builds(&procs, &mut s);
         let warned = s.disk_warned;
         let acts = guard::decide(r, &procs, &mut s, t);
         if s.disk_warned != warned {

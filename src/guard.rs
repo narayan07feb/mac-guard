@@ -102,6 +102,8 @@ pub struct State {
     pub stopped_since: HashMap<i32, f64>,
     /// The last low-disk warning: when, and the GB free then.
     pub disk_warned: Option<(f64, f64)>,
+    /// Build processes already set to BUILD_NICE.
+    pub niced: std::collections::HashSet<i32>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -344,6 +346,38 @@ pub fn resume_saved() {
     let _ = std::fs::remove_file(state_path());
 }
 
+/// Gradle and Kotlin daemons and workers run at this lower priority, so hooks, editors and the UI win
+/// the CPU while a build runs (a load of 30 timed out editor hooks). Never paused or killed.
+pub const BUILD_NICE: i32 = 10;
+
+/// The build processes not yet lowered; forgets the ones that ended.
+pub fn to_lower(procs: &[Proc], s: &mut State) -> Vec<i32> {
+    s.niced.retain(|pid| procs.iter().any(|p| p.pid == *pid));
+    procs
+        .iter()
+        .filter(|p| p.is_build() && !s.niced.contains(&p.pid))
+        .map(|p| p.pid)
+        .collect()
+}
+
+/// Lowers each new build process to BUILD_NICE (only ever lower, never raise; only our own processes).
+pub fn lower_builds(procs: &[Proc], s: &mut State) {
+    for pid in to_lower(procs, s) {
+        s.niced.insert(pid);
+        let who = pid as libc::id_t;
+        unsafe { *libc::__error() = 0 };
+        let now = unsafe { libc::getpriority(libc::PRIO_PROCESS, who) };
+        if unsafe { *libc::__error() } != 0 || now >= BUILD_NICE {
+            continue;
+        }
+        if unsafe { libc::setpriority(libc::PRIO_PROCESS, who, BUILD_NICE) } == 0 {
+            log(&format!(
+                "lowered build {pid} to nice {BUILD_NICE} (was {now})"
+            ));
+        }
+    }
+}
+
 pub fn apply(acts: &[Act], procs: &[Proc], s: &mut State, now: f64) {
     for a in acts {
         match a {
@@ -529,6 +563,45 @@ mod tests {
         assert_eq!(parse_disk_warned(&format!("{} {}", w.0, w.1)), Some(w));
         assert_eq!(parse_disk_warned(""), None);
         assert_eq!(parse_disk_warned("garbage"), None);
+    }
+
+    #[test]
+    fn each_build_process_is_lowered_once_and_ended_ones_are_forgotten() {
+        let p = |pid, command: &str| Proc {
+            pid,
+            ppid: 1,
+            cpu: 50.0,
+            rss_mb: 500.0,
+            stopped: false,
+            command: command.into(),
+        };
+        let procs = vec![
+            p(
+                10,
+                "java ... org.gradle.launcher.daemon.bootstrap.GradleDaemon 9.5.1",
+            ),
+            p(
+                11,
+                "java ... worker.org.gradle.process.internal.worker.GradleWorkerMain",
+            ),
+            p(
+                12,
+                "java ... org.jetbrains.kotlin.daemon.KotlinCompileDaemon",
+            ),
+            p(13, "/Applications/Chat.app/Contents/MacOS/Chat"),
+            p(14, "/System/Library/CoreServices/WindowServer"),
+        ];
+        let mut s = State::default();
+        assert_eq!(
+            to_lower(&procs, &mut s),
+            [10, 11, 12],
+            "builds only, never apps"
+        );
+        s.niced.extend([10, 11, 12]);
+        assert!(to_lower(&procs, &mut s).is_empty(), "once each");
+        let later = vec![p(11, "GradleWorkerMain"), p(20, "GradleDaemon")];
+        assert_eq!(to_lower(&later, &mut s), [20]);
+        assert_eq!(s.niced, [11].into(), "ended processes are forgotten");
     }
 
     #[test]

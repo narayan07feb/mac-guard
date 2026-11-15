@@ -48,6 +48,9 @@ Builds are never paused halfway: a paused Gradle build holds locks the running o
   the menu, to delete by hand. Each path and the MB freed go to the log.
   `mac-guard autoclean --dry-run` prints what it would delete.
 
+- Gradle and Kotlin daemons and workers run at nice 10 (lower priority), so prompts, editors and the UI
+  win the CPU while a build runs. Builds are never paused or killed for it.
+
 It never kills a process. Never touched: system processes (WindowServer, launchd, loginwindow).
 
 **Menu:** Wake frozen apps now · Pause busy builds for 45 s · Resume everything paused ·
