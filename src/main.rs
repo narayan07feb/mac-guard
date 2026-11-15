@@ -122,7 +122,10 @@ enum Cmd {
 fn guard_thread(proxy: EventLoopProxy<Ev>, cmds: Receiver<Cmd>) {
     guard::resume_saved();
     guard::log("started");
-    let mut s = State::default();
+    let mut s = State {
+        disk_warned: guard::load_disk_warned(),
+        ..State::default()
+    };
     let mut held_until: Option<(f64, Vec<i32>)> = None;
     loop {
         let t = now();
@@ -131,7 +134,11 @@ fn guard_thread(proxy: EventLoopProxy<Ev>, cmds: Receiver<Cmd>) {
         if autoclean::due(r.disk_free_gb, t as u64, autoclean::last_run()) {
             autoclean::start();
         }
+        let warned = s.disk_warned;
         let acts = guard::decide(r, &procs, &mut s, t);
+        if s.disk_warned != warned {
+            guard::save_disk_warned(s.disk_warned);
+        }
         guard::apply(&acts, &procs, &mut s, t);
         match cmds.recv_timeout(TICK) {
             Ok(Cmd::PauseBuilds(secs)) => {

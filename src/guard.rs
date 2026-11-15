@@ -305,6 +305,27 @@ pub fn notify(text: &str) {
 }
 
 /// The paused pids are kept on disk, so a guard that crashed resumes them when it starts.
+fn disk_warned_file() -> PathBuf {
+    slot_dir().join("disk-warned")
+}
+
+/// The last low-disk warning (time and GB free), kept on disk so a restart does not warn again at once.
+pub fn load_disk_warned() -> Option<(f64, f64)> {
+    parse_disk_warned(&std::fs::read_to_string(disk_warned_file()).ok()?)
+}
+
+fn parse_disk_warned(text: &str) -> Option<(f64, f64)> {
+    let (at, gb) = text.trim().split_once(' ')?;
+    Some((at.parse().ok()?, gb.parse().ok()?))
+}
+
+pub fn save_disk_warned(w: Option<(f64, f64)>) {
+    let _ = match w {
+        Some((at, gb)) => std::fs::write(disk_warned_file(), format!("{at} {gb}")),
+        None => std::fs::remove_file(disk_warned_file()),
+    };
+}
+
 pub fn save_paused(s: &State) {
     let p = state_path();
     let _ = std::fs::create_dir_all(p.parent().unwrap());
@@ -500,6 +521,14 @@ mod tests {
             1,
             "low again after it recovered: warn at once"
         );
+    }
+
+    #[test]
+    fn the_last_disk_warning_reads_back_as_written() {
+        let w = (1794750000.5, 18.8);
+        assert_eq!(parse_disk_warned(&format!("{} {}", w.0, w.1)), Some(w));
+        assert_eq!(parse_disk_warned(""), None);
+        assert_eq!(parse_disk_warned("garbage"), None);
     }
 
     #[test]
