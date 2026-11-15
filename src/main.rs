@@ -3,6 +3,7 @@
 //! warns when memory or disk runs low; and the Gradle build queue. `mac-guard status` prints
 //! the same in a terminal.
 
+mod autoclean;
 mod clean;
 mod guard;
 mod queue;
@@ -88,6 +89,7 @@ fn snapshot(r: Reading, procs: &[guard::Proc], s: &State) -> Snapshot {
         .map(|p| p.lines().map(String::from).collect())
         .unwrap_or_default();
     lines.extend(plan.iter().cloned());
+    lines.extend(autoclean::idle_lines());
     let claude: Vec<&guard::Proc> = procs.iter().filter(|p| p.is_claude()).collect();
     lines.push(format!(
         "Claude: {} sessions · {:.1} GB",
@@ -126,6 +128,9 @@ fn guard_thread(proxy: EventLoopProxy<Ev>, cmds: Receiver<Cmd>) {
         let t = now();
         let procs = guard::processes();
         let r = guard::read_mac();
+        if autoclean::due(r.disk_free_gb, t as u64, autoclean::last_run()) {
+            autoclean::start();
+        }
         let acts = guard::decide(r, &procs, &mut s, t);
         guard::apply(&acts, &procs, &mut s, t);
         match cmds.recv_timeout(TICK) {
@@ -372,6 +377,9 @@ fn main() {
         }
         _ => {}
     }
+    if args.first().map(String::as_str) == Some("autoclean") {
+        std::process::exit(autoclean::run(&args[1..]));
+    }
     if args.first().map(String::as_str) == Some("clean") {
         std::process::exit(clean::run(&args[1..]));
     }
@@ -401,6 +409,7 @@ fn main() {
             guard::log(&format!("build queue not served: {e}"));
         }
     });
+    std::thread::spawn(autoclean::list_idle_worktrees);
     let (tx, rx) = channel();
     std::thread::spawn(move || guard_thread(proxy, rx));
     let mut app = App {

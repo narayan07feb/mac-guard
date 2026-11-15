@@ -22,7 +22,7 @@ pub fn allowed(path: &Path, home: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn size_mb(p: &Path) -> u64 {
+pub fn size_mb(p: &Path) -> u64 {
     std::process::Command::new("du")
         .args(["-sk", &p.to_string_lossy()])
         .output()
