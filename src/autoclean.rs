@@ -278,7 +278,12 @@ pub fn start() {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let _ = std::fs::write(stamp(), now.to_string()); // once per 6 h, even if it fails to start
-    match std::env::current_exe().map(|exe| Command::new(exe).arg("autoclean").spawn()) {
+    // its own process group: a mac-guard restart (launchd stops the job's group) must not kill a
+    // clean halfway (seen 17:44: the restart ended it before it deleted anything)
+    use std::os::unix::process::CommandExt;
+    match std::env::current_exe()
+        .map(|exe| Command::new(exe).arg("autoclean").process_group(0).spawn())
+    {
         Ok(Ok(mut child)) => {
             crate::guard::log("auto clean started: disk under 20 GB free");
             std::thread::spawn(move || child.wait()); // reap it when it ends
