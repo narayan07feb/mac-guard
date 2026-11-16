@@ -67,7 +67,7 @@ impl Proc {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 pub enum Level {
     Ok,
     Warn,
@@ -112,8 +112,16 @@ pub enum Act {
     Wake(i32, String),
 }
 
-/// The actions for this moment. Forgets paused builds that ended.
-pub fn decide(r: Reading, procs: &[Proc], s: &mut State, now: f64) -> Vec<Act> {
+/// The actions for this moment. Forgets paused builds that ended. `queued` are the build
+/// processes that hold or wait for the slot; `folder` names a build's project for the warning.
+pub fn decide(
+    r: Reading,
+    procs: &[Proc],
+    queued: &[i32],
+    folder: &dyn Fn(i32) -> String,
+    s: &mut State,
+    now: f64,
+) -> Vec<Act> {
     s.paused
         .retain(|pid, _| procs.iter().any(|p| p.pid == *pid));
     let mut acts = Vec::new();
@@ -153,6 +161,26 @@ pub fn decide(r: Reading, procs: &[Proc], s: &mut State, now: f64) -> Vec<Act> {
             ),
         ));
     }
+    // a build that skipped the queue (an IDE sync: no tasks, so the init script lets it run)
+    // while another build runs and memory runs low: nothing can stop it safely, so say where it
+    // comes from
+    if busy.len() >= 2 && r.level() >= Level::Warn {
+        let outside: Vec<String> = busy
+            .iter()
+            .filter(|p| !queued.contains(&p.pid))
+            .map(|p| format!("{} ({:.1} GB)", folder(p.pid), p.rss_mb / 1024.0))
+            .collect();
+        if !outside.is_empty() {
+            acts.push(Act::Notify(
+                "outside",
+                format!(
+                    "{} builds running; outside the queue: {}.",
+                    busy.len(),
+                    outside.join(", ")
+                ),
+            ));
+        }
+    }
     let again = s.disk_warned.is_none_or(|(at, gb)| {
         now - at >= DISK_WARN_EVERY_S || gb - r.disk_free_gb >= DISK_WARN_DROP_GB
     });
@@ -170,6 +198,22 @@ pub fn decide(r: Reading, procs: &[Proc], s: &mut State, now: f64) -> Vec<Act> {
 
 // ------------------------------------------------------------------ reading the Mac
 
+/// The project folder of a build (its working directory's last part), else its pid.
+pub fn folder(pid: i32) -> String {
+    Command::new("lsof")
+        .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+        .output()
+        .ok()
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .find_map(|l| l.strip_prefix('n').map(String::from))
+        })
+        .and_then(|d| d.rsplit('/').next().map(String::from))
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| format!("pid {pid}"))
+}
+
 fn sysctl_u32(name: &str) -> Option<u32> {
     let c = std::ffi::CString::new(name).ok()?;
     let mut v: u32 = 0;
@@ -186,7 +230,17 @@ fn sysctl_u32(name: &str) -> Option<u32> {
     (rc == 0).then_some(v)
 }
 
-fn swap_free_mb() -> Option<f64> {
+/// Disk macOS keeps for itself: swap can grow only into the free disk above this.
+pub const SWAP_DISK_RESERVE_GB: f64 = 10.0;
+
+/// Swap room: free space in the swap files plus the free disk above the reserve. macOS adds swap
+/// files as needed, so the files alone read near 0 on a healthy Mac (0 right after a boot).
+pub fn swap_room_mb(file_free_mb: f64, disk_free_gb: f64) -> f64 {
+    file_free_mb + (disk_free_gb - SWAP_DISK_RESERVE_GB).max(0.0) * 1024.0
+}
+
+/// (free, used) MB in the swap files.
+pub fn swap_files_mb() -> Option<(f64, f64)> {
     let c = std::ffi::CString::new("vm.swapusage").ok()?;
     let mut v: libc::xsw_usage = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::xsw_usage>();
@@ -199,7 +253,7 @@ fn swap_free_mb() -> Option<f64> {
             0,
         )
     };
-    (rc == 0).then(|| v.xsu_avail as f64 / 1_048_576.0)
+    (rc == 0).then(|| (v.xsu_avail as f64 / 1_048_576.0, v.xsu_used as f64 / 1_048_576.0))
 }
 
 fn disk_free_gb() -> f64 {
@@ -216,10 +270,11 @@ fn disk_free_gb() -> f64 {
 }
 
 pub fn read_mac() -> Reading {
+    let disk = disk_free_gb();
     Reading {
         free_pct: sysctl_u32("kern.memorystatus_level").unwrap_or(100),
-        swap_free_mb: swap_free_mb().unwrap_or(f64::MAX),
-        disk_free_gb: disk_free_gb(),
+        swap_free_mb: swap_files_mb().map_or(f64::MAX, |(free, _)| swap_room_mb(free, disk)),
+        disk_free_gb: disk,
     }
 }
 
@@ -270,7 +325,7 @@ pub fn signal_tree(pid: i32, sig: i32, procs: &[Proc]) {
 
 // ------------------------------------------------------------------ acting
 
-fn home() -> PathBuf {
+pub fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_default())
 }
 
@@ -464,6 +519,10 @@ mod tests {
         }
     }
 
+    fn none(pid: i32) -> String {
+        format!("pid {pid}")
+    }
+
     fn kinds(acts: &[Act]) -> Vec<String> {
         acts.iter()
             .map(|a| match a {
@@ -493,7 +552,8 @@ mod tests {
     #[test]
     fn builds_are_never_paused_only_reported() {
         let two = [daemon(10, 300.0), daemon(20, 300.0)];
-        let acts = decide(CRIT, &two, &mut State::default(), 1000.0);
+        // both in the queue: only the memory warning
+        let acts = decide(CRIT, &two, &[10, 20], &none, &mut State::default(), 1000.0);
         assert_eq!(kinds(&acts), ["notify critical"]);
         match &acts[0] {
             Act::Notify(_, text) => assert!(text.ends_with("2 builds running."), "{text}"),
@@ -502,11 +562,32 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_build_outside_the_queue_is_named_when_another_build_runs() {
+        let mut ide = daemon(20, 300.0);
+        ide.rss_mb = 2150.0;
+        let folder = |pid: i32| if pid == 20 { "work-app-wt-1234".to_string() } else { none(pid) };
+        let warn = Reading { free_pct: 18, swap_free_mb: 5000.0, disk_free_gb: 100.0 };
+        let acts = decide(warn, &[daemon(10, 300.0), ide.clone()], &[10], &folder, &mut State::default(), 1000.0);
+        assert_eq!(
+            acts,
+            [Act::Notify(
+                "outside",
+                "2 builds running; outside the queue: work-app-wt-1234 (2.1 GB).".into()
+            )]
+        );
+        // not when memory is fine, nor alone, nor next to an idle build
+        assert!(decide(OK, &[daemon(10, 300.0), ide.clone()], &[10], &folder, &mut State::default(), 1000.0).is_empty());
+        assert!(decide(warn, &[ide.clone()], &[], &folder, &mut State::default(), 1000.0).is_empty());
+        let idle = daemon(10, 1.0);
+        assert!(decide(warn, &[idle, ide], &[], &folder, &mut State::default(), 1000.0).is_empty());
+    }
+
+    #[test]
     fn idle_builds_and_protected_processes_are_not_counted() {
         let mut system = daemon(30, 400.0);
         system.command = "/usr/libexec/launchd GradleDaemon".into();
         let procs = [daemon(10, 300.0), daemon(20, 1.0), system];
-        let acts = decide(CRIT, &procs, &mut State::default(), 1000.0);
+        let acts = decide(CRIT, &procs, &[], &none, &mut State::default(), 1000.0);
         match &acts[..] {
             [Act::Notify("critical", text)] => {
                 assert!(text.ends_with("1 builds running."), "{text}")
@@ -515,7 +596,7 @@ mod tests {
         }
         let idle = [daemon(10, 1.0)];
         assert!(
-            decide(CRIT, &idle, &mut State::default(), 1000.0).is_empty(),
+            decide(CRIT, &idle, &[], &none, &mut State::default(), 1000.0).is_empty(),
             "no build works"
         );
     }
@@ -523,14 +604,14 @@ mod tests {
     #[test]
     fn nothing_happens_when_memory_is_fine() {
         let procs = [daemon(10, 300.0), daemon(20, 300.0)];
-        assert!(decide(OK, &procs, &mut State::default(), 1000.0).is_empty());
+        assert!(decide(OK, &procs, &[], &none, &mut State::default(), 1000.0).is_empty());
     }
 
     #[test]
     fn a_paused_build_that_ended_is_forgotten() {
         let mut s = State::default();
         s.paused.insert(20, 1000.0);
-        decide(CRIT, &[daemon(10, 300.0)], &mut s, 1001.0);
+        decide(CRIT, &[daemon(10, 300.0)], &[], &none, &mut s, 1001.0);
         assert!(s.paused.is_empty());
     }
 
@@ -542,7 +623,7 @@ mod tests {
             disk_free_gb: gb,
         };
         let mut s = State::default();
-        let mut warns = |gb, t| kinds(&decide(at(gb), &[], &mut s, t)).len();
+        let mut warns = |gb, t| kinds(&decide(at(gb), &[], &[], &none, &mut s, t)).len();
         assert_eq!(warns(14.0, 0.0), 1);
         assert_eq!(warns(13.9, 300.0), 0, "5 min later, 0.1 GB less: quiet");
         assert_eq!(warns(13.1, 600.0), 0, "0.9 GB less: quiet");
@@ -612,7 +693,7 @@ mod tests {
             disk_free_gb: 15.0, // swap needs room to grow: warn well before the disk is full
         };
         assert_eq!(
-            kinds(&decide(r, &[], &mut State::default(), 1000.0)),
+            kinds(&decide(r, &[], &[], &none, &mut State::default(), 1000.0)),
             ["notify disk"]
         );
     }
@@ -633,10 +714,10 @@ mod tests {
         let procs = [app, tool, build];
         // critical memory: the held build must stay paused
         assert!(
-            decide(CRIT, &procs, &mut s, 1000.0).is_empty(),
+            decide(CRIT, &procs, &[], &none, &mut s, 1000.0).is_empty(),
             "just seen stopped"
         );
-        let acts = decide(CRIT, &procs, &mut s, 1000.0 + WAKE_AFTER_S);
+        let acts = decide(CRIT, &procs, &[], &none, &mut s, 1000.0 + WAKE_AFTER_S);
         assert_eq!(
             kinds(&acts),
             ["wake 40"],
@@ -649,12 +730,12 @@ mod tests {
         // a short stop that ended is forgotten
         let mut s = State::default();
         let mut once = procs[0].clone();
-        decide(OK, std::slice::from_ref(&once), &mut s, 0.0);
+        decide(OK, std::slice::from_ref(&once), &[], &none, &mut s, 0.0);
         once.stopped = false;
-        decide(OK, std::slice::from_ref(&once), &mut s, 5.0);
+        decide(OK, std::slice::from_ref(&once), &[], &none, &mut s, 5.0);
         once.stopped = true;
         assert!(
-            decide(OK, &[once], &mut s, WAKE_AFTER_S).is_empty(),
+            decide(OK, &[once], &[], &none, &mut s, WAKE_AFTER_S).is_empty(),
             "stopped again just now"
         );
     }

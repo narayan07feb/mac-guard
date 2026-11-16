@@ -18,7 +18,7 @@ install/device tests, others, low; then the shorter estimate, then arrival; ever
 waiting moves a build up one class. Estimates are the median of the last five runs
 (`~/.mac-guard/history.tsv`). `mac-guard queue` and the menu show the plan with start and end
 times. Light builds (compile, unit tests, lint, debug assemble, IDE sync) never wait. Memory gate: the
-next build takes a free slot only while the Mac has 30% memory, 0.7 GB swap and 20 GB disk free
+next build takes a free slot only while the Mac has 30% memory, 0.7 GB swap room and 20 GB disk free
 (the plan shows "Waiting for room: ..."); after 20 minutes of waiting it starts anyway. A
 running build is never paused or stopped by it. If
 mac-guard is not running, builds run without the queue. Off switch: `touch ~/.mac-guard/slot-off`.
@@ -39,6 +39,12 @@ Builds are never paused halfway: a paused Gradle build holds locks the running o
 **What the guard does on its own (every 3 s):**
 - A Mac app stopped for 20 s (it looks "not responding"): it sends it the continue signal.
 - Memory critical while builds run, or disk under 20 GB free (swap grows on it): a notification.
+- Memory log: `~/.mac-guard/mem.tsv` lists the top memory users by app (footprint, as Activity
+  Monitor counts it), wired memory (GPU models such as Ollama), swap used and disk free. Every
+  minute while amber or red, every 10 minutes when green, at once when the level gets worse.
+  Under 2 MB (older lines move to `mem.tsv.1`). Read it after a hang: `tail -20 ~/.mac-guard/mem.tsv`.
+- Swap is read as swap room: free space in the swap files plus free disk above 10 GB. macOS adds
+  swap files as needed, so the files alone read near 0 on a healthy Mac (0 right after a boot).
 
 - Disk under 20 GB free: auto clean (at most once in 6 hours; under 8 GB, every 30 minutes at most), through the safe clean path.
   Only this list: `~/.gradle/caches/build-cache-1`, old `caches/transforms-*`, caches of Gradle

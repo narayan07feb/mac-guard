@@ -6,6 +6,7 @@
 mod autoclean;
 mod clean;
 mod guard;
+mod memlog;
 mod queue;
 
 use guard::{Level, Reading, State};
@@ -54,7 +55,7 @@ fn title(r: &Reading, plan: &[String], paused: usize) -> String {
 
 fn snapshot(r: Reading, procs: &[guard::Proc], s: &State) -> Snapshot {
     let mut lines = vec![format!(
-        "Memory {}% free · swap {:.1} GB free · disk {:.0} GB free",
+        "Memory {}% free · swap room {:.1} GB · disk {:.0} GB free",
         r.free_pct,
         r.swap_free_mb / 1024.0,
         r.disk_free_gb
@@ -119,7 +120,11 @@ enum Cmd {
 }
 
 /// The guard loop: reads the Mac every few seconds, acts, and sends the snapshot to the menu.
-fn guard_thread(proxy: EventLoopProxy<Ev>, cmds: Receiver<Cmd>) {
+fn guard_thread(
+    proxy: EventLoopProxy<Ev>,
+    cmds: Receiver<Cmd>,
+    q: std::sync::Arc<std::sync::Mutex<queue::Queue>>,
+) {
     guard::resume_saved();
     guard::log("started");
     let mut s = State {
@@ -127,16 +132,25 @@ fn guard_thread(proxy: EventLoopProxy<Ev>, cmds: Receiver<Cmd>) {
         ..State::default()
     };
     let mut held_until: Option<(f64, Vec<i32>)> = None;
+    let mut mem_logged: Option<(f64, Level)> = None;
     loop {
         let t = now();
         let procs = guard::processes();
         let r = guard::read_mac();
+        if memlog::due(r.level(), mem_logged, t) {
+            memlog::write(&r, &procs);
+            mem_logged = Some((t, r.level()));
+        }
         if autoclean::due(r.disk_free_gb, t as u64, autoclean::last_run()) {
             autoclean::start();
         }
         guard::lower_builds(&procs, &mut s);
         let warned = s.disk_warned;
-        let acts = guard::decide(r, &procs, &mut s, t);
+        let queued: Vec<i32> = q
+            .lock()
+            .map(|q| q.holder.iter().chain(&q.waiting).map(|e| e.pid).collect())
+            .unwrap_or_default();
+        let acts = guard::decide(r, &procs, &queued, &guard::folder, &mut s, t);
         if s.disk_warned != warned {
             guard::save_disk_warned(s.disk_warned);
         }
@@ -407,19 +421,19 @@ fn main() {
         let _ = wake.send_event(Ev::Click(e));
     }));
     let dir = guard::slot_dir();
-    let q = queue::Queue::with_history(dir.join("history.tsv"));
+    // shared with the guard, which names builds that run outside it
+    let q = std::sync::Arc::new(std::sync::Mutex::new(queue::Queue::with_history(
+        dir.join("history.tsv"),
+    )));
+    let served = q.clone();
     std::thread::spawn(move || {
-        if let Err(e) = queue::serve(
-            &dir,
-            std::sync::Arc::new(std::sync::Mutex::new(q)),
-            queue::room,
-        ) {
+        if let Err(e) = queue::serve(&dir, served, queue::room) {
             guard::log(&format!("build queue not served: {e}"));
         }
     });
     std::thread::spawn(autoclean::list_idle_worktrees);
     let (tx, rx) = channel();
-    std::thread::spawn(move || guard_thread(proxy, rx));
+    std::thread::spawn(move || guard_thread(proxy, rx, q));
     let mut app = App {
         tray: None,
         shown: None,

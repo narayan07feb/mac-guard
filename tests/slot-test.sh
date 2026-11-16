@@ -2,14 +2,14 @@
 # Checks the Gradle build slot (gradle/mac-guard-slot.init.gradle) with real Gradle builds of tiny
 # projects, in a throwaway Gradle home and slot folder, so it never touches real builds or caches.
 #   1. two heavy builds: the second waits before its settings until the first has ended
-#   2. a light build during a heavy one runs at once
+#   2. every build queues (a compile too); only IDE sync and admin tasks run at once
 #   3. configuration-cache hit: the second waits before its first task
 #   4. a heavy build that fails frees the slot
 #   5. priority: a release build that joins the queue later still goes before a publish build
 #   6. two builds that both store a configuration cache entry do not take turns (Gradle swaps the
 #      configuration phase's services for new ones before the tasks: the slot must survive that)
-#   7. only a task's own name counts (compileDebugAndroidTestKotlin, bundleBench stay light)
-#   8. memory gate: a heavy build waits for room before it starts, a light one never waits
+#   7. only a task's own name counts; compile, bench and unit-test builds queue too
+#   8. memory gate: a queued build waits for room before it starts, an IDE sync never waits
 #      (MAC_GUARD_ROOM_FILE stands in for this Mac's memory, so real memory never blocks the test)
 # Usage: tests/slot-test.sh   (GRADLE=/path/to/bin/gradle to pick a Gradle; default: newest wrapper)
 set -u
@@ -38,7 +38,8 @@ Thread.sleep(3000)
 EOF
   cat > "$T/$1/build.gradle" <<EOF
 def fail = providers.gradleProperty("fail").isPresent()
-tasks.register("$2") {
+// newer Gradle (9.8) has its own prepareKotlinBuildScriptModel: add to it, do not register again
+(tasks.names.contains("$2") ? tasks.named("$2") : tasks.register("$2")).configure {
     doLast {
         println "START \${System.currentTimeMillis()}"
         Thread.sleep(4000)
@@ -72,19 +73,23 @@ project androidtest compileDebugAndroidTestKotlin
 project bench bundleBench
 project unitrel testReleaseUnitTest
 project pathrel bundleRelease
+project sync prepareKotlinBuildScriptModel
 echo "Gradle: $G"
 
-echo "1+2. two heavy builds and a light one"
+echo "1+2. two heavy builds, a compile and an IDE sync"
 run heavy1 h1.log assembleRelease & J1=$!; sleep 1
 run heavy2 h2.log bundleRelease & J2=$!; sleep 1
-run light l.log compileDebugKotlin
-wait $J1 $J2
-[ "$(code h1.log)$(code h2.log)$(code l.log)" = 000 ] && r=ok || r=no; check $r "all three succeed"
+run light l.log compileDebugKotlin & J3=$!; sleep 1
+run sync y.log prepareKotlinBuildScriptModel
+wait $J1 $J2 $J3
+[ "$(code h1.log)$(code h2.log)$(code l.log)$(code y.log)" = 0000 ] && r=ok || r=no; check $r "all four succeed"
 apart h1.log h2.log && r=ok || r=no
 check $r "the second heavy build read its settings only after the first ended"
+apart h1.log l.log && apart h2.log l.log && grep -q "mac-guard: queued behind" "$T/l.log" && r=ok || r=no
+check $r "the compile build queued too and never overlapped a heavy build"
 early=$(at h1.log END); [ "$(at h2.log END)" -lt "$early" ] && early=$(at h2.log END)
-[ "$(at l.log SETTINGS)" -lt "$early" ] && r=ok || r=no
-check $r "the light build did not wait (it began while the first heavy build ran)"
+[ "$(at y.log SETTINGS)" -lt "$early" ] && r=ok || r=no
+check $r "the IDE sync did not wait (it began while the first heavy build ran)"
 
 echo "3. configuration-cache hit"
 run heavy1 s1.log assembleRelease --configuration-cache   # store the cache entries
@@ -140,17 +145,18 @@ wait $J1 $J2 $J3 $J4
 [ "$(code k1.log)$(code k2.log)$(code k3.log)$(code k4.log)$(code k5.log)" = 00000 ] && r=ok || r=no; check $r "the builds succeed"
 apart k1.log k2.log && r=ok || r=no
 check $r "a heavy task given with its path (:bundleRelease) still queued"
-early=$(at k1.log END); [ "$(at k2.log END)" -lt "$early" ] && early=$(at k2.log END)
-[ "$(at k3.log SETTINGS)" -lt "$early" ] && [ "$(at k4.log SETTINGS)" -lt "$early" ] \
-  && [ "$(at k5.log SETTINGS)" -lt "$early" ] && r=ok || r=no
-check $r "compileDebugAndroidTestKotlin, bundleBench and testReleaseUnitTest did not wait"
+grep -q "mac-guard: queued behind" "$T/k3.log" && grep -q "mac-guard: queued behind" "$T/k4.log" \
+  && grep -q "mac-guard: queued behind" "$T/k5.log" && r=ok || r=no
+check $r "compileDebugAndroidTestKotlin, bundleBench and testReleaseUnitTest queued too"
+r=ok; for a in k1 k2 k3 k4 k5; do for b in k1 k2 k3 k4 k5; do [ $a \< $b ] && { apart $a.log $b.log || r=no; }; done; done
+check $r "none of the five overlapped"
 grep -q "^pathrel|bundleRelease	" "$MAC_GUARD_DIR/history.tsv" && r=ok || r=no
 check $r "the history key is the project and the task's own name"
 
 echo "8. memory gate"
 echo "memory 10% free (test)" > "$T/room"
 run heavy1 g1.log assembleRelease & J1=$!; sleep 6
-run light g2.log compileDebugKotlin
+run sync g2.log prepareKotlinBuildScriptModel
 opened=$(now); : > "$T/room"
 wait $J1
 [ "$(code g1.log)$(code g2.log)" = 00 ] && r=ok || r=no; check $r "both succeed"
@@ -159,6 +165,6 @@ check $r "the heavy build said it waits for room"
 [ "$(at g1.log SETTINGS)" -gt "$opened" ] && r=ok || r=no
 check $r "the heavy build read its settings only after the room came back"
 [ "$(at g2.log SETTINGS)" -lt "$opened" ] && r=ok || r=no
-check $r "the light build did not wait for room"
+check $r "the IDE sync did not wait for room"
 
 if [ "$fails" = 0 ]; then echo "PASS"; else echo "FAIL ($fails), logs in $T"; exit 1; fi

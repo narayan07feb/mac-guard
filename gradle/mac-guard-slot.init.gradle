@@ -1,8 +1,9 @@
 // mac-guard build queue: one heavy Gradle build at a time on this Mac, in priority order.
 //
-// A heavy build is one that asks for a task (by its own name, not its module) that builds a
-// release (assemble/bundle/package/minify...Release, or plain assemble/bundle/build), installs,
-// runs device tests (connected...) or publishes.
+// Every build joins the queue (owner 2026-11-16), except a build with no tasks (an IDE sync builds
+// models only) or one that asks only for small admin tasks (help, tasks, clean, IDE sync task ...).
+// The class comes from a task's own name, not its module: release builds first, then installs and
+// device tests, then the rest (unit tests, compile, lint, debug assemble, publish).
 // Two at once fill memory (R8 alone takes several GB) and the Mac stops responding; pausing one
 // halfway does not help, because a paused build holds Gradle locks the other needs. So a heavy
 // build joins mac-guard's queue (a Unix socket, ~/.mac-guard/q.sock) and waits for its turn. It
@@ -13,8 +14,7 @@
 //
 // It waits before reading its settings, so configuration (long and memory-hungry for a big app)
 // is queued too; a configuration-cache hit skips that phase, so then it waits before its first
-// task. Only the root build joins (included builds such as build-logic run inside it). Light
-// builds (compile, unit tests, lint, debug assemble, IDE sync) never wait.
+// task. Only the root build joins (included builds such as build-logic run inside it).
 //
 // A socket and not files: Gradle counts every file its build logic reads while configuring as an
 // input of the configuration cache, and queue state changes after every build. If mac-guard is
@@ -109,14 +109,18 @@ abstract class MacGuardEnd implements Plugin<Gradle> {
     void apply(Gradle g) { flowScope.always(MacGuardRelease) {} }
 }
 
-// The queue class of one task name (its last part): 2 release, 3 device, 4 other heavy work,
-// 9 light (never queued).
+// The queue class of one task name (its last part): 2 release, 3 device, 4 everything else
+// (unit tests, compile, lint, debug assemble, publish), 9 free (never queued): IDE sync and small
+// admin tasks. Owner 2026-11-16: "ideally all gradle should be queue" (three work-app unit
+// test runs at ~7 GB each filled the 24 GB Mac while tests were free).
 class MacGuardKind {
+    static final Set<String> FREE = ['help', 'tasks', 'projects', 'properties', 'dependencies',
+        'clean', 'wrapper', 'prepareKotlinBuildScriptModel'] as Set
     static int cls(String task) {
+        if (task in FREE) return 9
         if (task =~ /(?i)^(assemble|bundle|package|minify|install)\w*release/ || task =~ /^(assemble|bundle|build)$/) return 2
         if (task =~ /^(install|connected)/) return 3
-        if (task =~ /^publish/) return 4
-        9
+        4
     }
 }
 
