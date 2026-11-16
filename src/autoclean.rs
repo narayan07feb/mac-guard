@@ -16,6 +16,11 @@ use std::time::{Duration, SystemTime};
 
 pub const DISK_GB: f64 = 20.0;
 pub const EVERY_S: u64 = 6 * 3600;
+/// Under this much free disk the 6-hour wait is skipped (owner 2026-11-16): swap and builds need room
+/// now. A run still waits URGENT_GAP_S after the last one, so a disk with nothing left to clean is not
+/// cleaned again and again.
+pub const URGENT_GB: f64 = 8.0;
+pub const URGENT_GAP_S: u64 = 30 * 60;
 const RECENT: Duration = Duration::from_secs(2 * 3600);
 const IDLE_DAYS: u64 = 7;
 
@@ -298,7 +303,13 @@ fn stamp() -> PathBuf {
 
 /// Whether the guard should start an auto clean now.
 pub fn due(disk_free_gb: f64, now_s: u64, last_s: Option<u64>) -> bool {
-    disk_free_gb < DISK_GB && last_s.is_none_or(|l| now_s.saturating_sub(l) >= EVERY_S)
+    let since = last_s.map(|l| now_s.saturating_sub(l));
+    let gap = if disk_free_gb < URGENT_GB {
+        URGENT_GAP_S
+    } else {
+        EVERY_S
+    };
+    disk_free_gb < DISK_GB && since.is_none_or(|s| s >= gap)
 }
 
 pub fn last_run() -> Option<u64> {
@@ -343,14 +354,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn it_runs_only_on_low_disk_and_at_most_every_6_hours() {
+    fn it_runs_on_low_disk_every_6_hours_or_every_30_minutes_under_8_gb() {
         assert!(due(19.0, 100_000, None));
         assert!(!due(20.0, 100_000, None), "20 GB free: not low");
         assert!(
-            !due(5.0, 100_000, Some(100_000 - EVERY_S + 1)),
+            !due(12.0, 100_000, Some(100_000 - EVERY_S + 1)),
             "ran under 6 h ago"
         );
-        assert!(due(5.0, 100_000, Some(100_000 - EVERY_S)));
+        assert!(due(10.0, 100_000, Some(100_000 - EVERY_S)));
+        assert!(
+            !due(10.0, 100_000, Some(100_000 - 3600)),
+            "10 GB: still the 6-hour wait"
+        );
+        assert!(
+            due(7.9, 100_000, Some(100_000 - URGENT_GAP_S)),
+            "under 8 GB: 30 minutes after the last run is enough"
+        );
+        assert!(
+            !due(7.9, 100_000, Some(100_000 - URGENT_GAP_S + 1)),
+            "but not sooner"
+        );
     }
 
     #[test]

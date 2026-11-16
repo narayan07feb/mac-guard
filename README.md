@@ -40,7 +40,7 @@ Builds are never paused halfway: a paused Gradle build holds locks the running o
 - A Mac app stopped for 20 s (it looks "not responding"): it sends it the continue signal.
 - Memory critical while builds run, or disk under 20 GB free (swap grows on it): a notification.
 
-- Disk under 20 GB free: auto clean (at most once in 6 hours), through the safe clean path.
+- Disk under 20 GB free: auto clean (at most once in 6 hours; under 8 GB, every 30 minutes at most), through the safe clean path.
   Only this list: `~/.gradle/caches/build-cache-1`, old `caches/transforms-*`, caches of Gradle
   versions no repo's wrapper and no running Gradle uses, `build/` folders of the ForgeByte game
   repos and ci-local temp copies (a `build/` or copy changed in the last 2 hours is skipped).
