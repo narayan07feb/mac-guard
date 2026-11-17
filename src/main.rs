@@ -7,6 +7,7 @@ mod autoclean;
 mod clean;
 mod guard;
 mod memlog;
+mod net;
 mod queue;
 
 use guard::{Level, Reading, State};
@@ -172,7 +173,7 @@ fn guard_thread(
             }
             Ok(Cmd::WakeApps) => {
                 let n = guard::wake_apps(&s);
-                guard::notify(&format!("Woke {n} stopped app processes"));
+                guard::notify(&format!("Sent wake to every app ({n} were stopped)"));
             }
             Ok(Cmd::ResumeAll) => {
                 guard::resume_all(&mut s, "resumed by hand");
@@ -268,6 +269,7 @@ struct App {
     shown: Option<Snapshot>,
     cmds: Sender<Cmd>,
     wake: MenuItem,
+    net: MenuItem,
     pause: MenuItem,
     resume: MenuItem,
     log: MenuItem,
@@ -299,6 +301,10 @@ impl App {
     fn click(&mut self, e: MenuEvent) {
         let cmd = if e.id == *self.wake.id() {
             Cmd::WakeApps
+        } else if e.id == *self.net.id() {
+            // seconds to a minute of waiting: keep it off the menu and guard threads
+            std::thread::spawn(net::fix);
+            return;
         } else if e.id == *self.pause.id() {
             Cmd::PauseBuilds(45)
         } else if e.id == *self.resume.id() {
@@ -322,7 +328,7 @@ impl App {
             let _ = menu.append(&MenuItem::new(l, false, None));
         }
         let _ = menu.append(&PredefinedMenuItem::separator());
-        for i in [&self.wake, &self.pause, &self.resume, &self.log] {
+        for i in [&self.wake, &self.net, &self.pause, &self.resume, &self.log] {
             let _ = menu.append(i);
         }
         let _ = menu.append(&PredefinedMenuItem::separator());
@@ -439,6 +445,7 @@ fn main() {
         shown: None,
         cmds: tx,
         wake: MenuItem::new("Wake frozen apps now", true, None),
+        net: MenuItem::new("Fix network (reconnect VPN)", true, None),
         pause: MenuItem::new("Pause busy builds for 45 s", true, None),
         resume: MenuItem::new("Resume everything paused", true, None),
         log: MenuItem::new("Open log", true, None),

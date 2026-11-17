@@ -466,19 +466,39 @@ pub fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Sends the continue signal to every stopped Mac app (a running one would ignore it). Builds
-/// the guard holds stay paused. Returns how many were woken.
+/// Every process of every Mac app (main binary, bundle helpers, their children), stopped or
+/// not, minus the builds the guard holds. A hung app is often not in state T (Term was S/U on
+/// 16 Nov) and its helpers live outside Contents/MacOS: only CONT to the whole bundle woke it.
+pub fn wake_targets(procs: &[Proc], paused: &HashMap<i32, f64>) -> Vec<i32> {
+    let held: Vec<i32> = paused.keys().flat_map(|p| tree(*p, procs)).collect();
+    let mut out: Vec<i32> = procs
+        .iter()
+        .filter(|p| p.command.contains(".app/Contents/") && !p.protected())
+        .flat_map(|p| tree(p.pid, procs))
+        .filter(|p| !held.contains(p))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Sends the continue signal to every app process (a running one ignores it). Builds the guard
+/// holds stay paused. Returns how many were stopped.
 pub fn wake_apps(s: &State) -> usize {
     let procs = processes();
-    let stopped: Vec<&Proc> = procs
+    let pids = wake_targets(&procs, &s.paused);
+    let stopped = procs
         .iter()
-        .filter(|p| p.is_app() && p.stopped && !s.paused.contains_key(&p.pid))
-        .collect();
-    for p in &stopped {
-        unsafe { libc::kill(p.pid, libc::SIGCONT) };
-        log(&format!("woke {} by hand", p.pid));
+        .filter(|p| p.stopped && pids.contains(&p.pid))
+        .count();
+    for p in &pids {
+        unsafe { libc::kill(*p, libc::SIGCONT) };
     }
-    stopped.len()
+    log(&format!(
+        "woke all app processes by hand: {} sent, {stopped} were stopped",
+        pids.len()
+    ));
+    stopped
 }
 
 /// Resumes every build the guard paused.
@@ -696,6 +716,28 @@ mod tests {
             kinds(&decide(r, &[], &[], &none, &mut State::default(), 1000.0)),
             ["notify disk"]
         );
+    }
+
+    #[test]
+    fn wake_by_hand_reaches_the_whole_bundle_but_not_a_held_build() {
+        let p = |pid, ppid, cmd: &str| Proc {
+            ppid,
+            command: cmd.into(),
+            ..daemon(pid, 0.0)
+        };
+        let procs = [
+            p(10, 1, "/Applications/Term.app/Contents/MacOS/Term"), // hung, not stopped
+            p(11, 1, "/Applications/Term.app/Contents/Resources/bin/term-helper"),
+            p(12, 10, "-zsh"),
+            p(13, 12, "claude"),
+            p(20, 1, "/Applications/Build.app/Contents/MacOS/java GradleDaemon"),
+            p(21, 20, "GradleWorkerMain"),
+            p(30, 1, "/usr/bin/python3 tool.py"),
+            p(40, 1, "/System/Library/CoreServices/WindowServer.app/Contents/MacOS/WindowServer"),
+        ];
+        let mut paused = HashMap::new();
+        paused.insert(20, 0.0);
+        assert_eq!(wake_targets(&procs, &paused), [10, 11, 12, 13]);
     }
 
     #[test]
