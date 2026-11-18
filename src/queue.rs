@@ -15,6 +15,12 @@
 //! 0.7 GB swap room, 20 GB disk free), so it does not start into a Mac that is about to hang. A
 //! build that waited 20 minutes starts anyway, so nobody waits forever. A running build is never
 //! paused or stopped; light builds never join the queue at all.
+//!
+//! Stalled holder: a build gives the slot back when its connection closes, but a build that hangs
+//! (a test that never ends, a build whose client was stopped while its daemon still runs it) keeps
+//! it open for hours (18 Nov: 3 h). When the holder is 3 times over its estimate and has used under
+//! 10 % CPU for 15 minutes, it moves to the stalled list and the next build takes the slot. It is
+//! never stopped; when it ends at last, its connection closes as usual.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -31,6 +37,10 @@ pub const GATE_DISK_GB: f64 = 20.0;
 pub const GATE_MAX_MS: u64 = 20 * 60 * 1000;
 /// The key `mac-guard clean` joins with (clean.rs).
 pub const CLEAN_KEY: &str = "mac-guard-clean";
+/// A holder this many times over its estimate, idle for STALL_IDLE_MS, gives the slot on.
+pub const STALL_OVER: u64 = 3;
+pub const STALL_IDLE_PCT: f64 = 10.0;
+pub const STALL_IDLE_MS: u64 = 15 * 60 * 1000;
 
 #[derive(Debug)]
 pub struct Entry {
@@ -43,6 +53,8 @@ pub struct Entry {
     pub est: u64,
     /// When it joined, or took the slot (ms since 1970).
     pub since: u64,
+    /// While it holds the slot: since when its CPU has stayed under STALL_IDLE_PCT.
+    idle_since: Option<u64>,
     /// Where `GO` goes; None in tests.
     stream: Option<UnixStream>,
 }
@@ -51,6 +63,8 @@ pub struct Entry {
 pub struct Queue {
     pub holder: Option<Entry>,
     pub waiting: Vec<Entry>,
+    /// Holders that hung and gave the slot on; still running, never stopped.
+    pub stalled: Vec<Entry>,
     next_id: u64,
     /// key -> seconds it held the slot, oldest first
     pub history: HashMap<String, Vec<u64>>,
@@ -160,14 +174,45 @@ impl Queue {
             build: build.to_string(),
             est: known.unwrap_or(default_est(cls)),
             since: now,
+            idle_since: None,
             stream,
         });
         self.next_id
     }
 
+    /// Called every few seconds with the holder's CPU (None when it cannot be read). A holder
+    /// STALL_OVER times over its estimate that stayed idle for STALL_IDLE_MS moves to `stalled`, so
+    /// the next build can start. Returns the log line when that happens.
+    pub fn check_stall(&mut self, now: u64, cpu: Option<f64>) -> Option<String> {
+        let h = self.holder.as_mut()?;
+        match cpu {
+            Some(c) if c < STALL_IDLE_PCT => {
+                h.idle_since.get_or_insert(now);
+            }
+            _ => h.idle_since = None,
+        }
+        let over = now.saturating_sub(h.since) > STALL_OVER * h.est * 1000;
+        let idle = h.idle_since.is_some_and(|s| now.saturating_sub(s) >= STALL_IDLE_MS);
+        if !(over && idle) {
+            return None;
+        }
+        let h = self.holder.take().unwrap();
+        let msg = format!(
+            "stalled build gave the slot on (not stopped): {} · pid {} · {} min in the slot, estimate {} min, idle {} min",
+            h.build,
+            h.pid,
+            now.saturating_sub(h.since) / 60_000,
+            h.est.div_ceil(60),
+            now.saturating_sub(h.idle_since.unwrap_or(now)) / 60_000
+        );
+        self.stalled.push(h);
+        Some(msg)
+    }
+
     /// A connection closed: a waiting build left, or the holder ended (its time is recorded).
     pub fn leave(&mut self, id: u64, now: u64) {
         self.waiting.retain(|e| e.id != id);
+        self.stalled.retain(|e| e.id != id); // a hung build ended at last: no history, its time says nothing
         if self.holder.as_ref().is_some_and(|h| h.id == id) {
             let h = self.holder.take().unwrap();
             let held = now.saturating_sub(h.since) / 1000;
@@ -214,6 +259,7 @@ impl Queue {
             };
             let mut e = self.waiting.remove(at);
             e.since = now;
+            e.idle_since = None;
             let sent = match &mut e.stream {
                 Some(s) => writeln!(s, "GO est={}", e.est).is_ok(),
                 None => true,
@@ -243,6 +289,14 @@ impl Queue {
             } else {
                 format!("Building: {} · pid {} · over its estimate", h.build, h.pid)
             });
+        }
+        for s in &self.stalled {
+            lines.push(format!(
+                "Stalled: {} · pid {} · since {}, gave the slot on (not stopped)",
+                s.build,
+                s.pid,
+                clock(s.since)
+            ));
         }
         if let (Some(why), Some(oldest)) =
             (&self.held_for, self.waiting.iter().map(|e| e.since).min())
@@ -274,6 +328,18 @@ pub fn clock(ms: u64) -> String {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe { libc::localtime_r(&secs, &mut tm) };
     format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+}
+
+/// A process's CPU use in percent (ps), None when it is gone or cannot be read.
+fn cpu_pct(pid: i32) -> Option<f64> {
+    if pid <= 0 {
+        return None;
+    }
+    let out = std::process::Command::new("ps")
+        .args(["-o", "%cpu=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
 pub fn socket_path(dir: &Path) -> PathBuf {
@@ -308,13 +374,22 @@ pub fn serve(
     let path = socket_path(dir);
     let _ = std::fs::remove_file(&path); // left by an earlier run
     let listener = UnixListener::bind(&path)?;
-    // the gate opens without a join or a leave: look again every few seconds
+    // the gate opens without a join or a leave, and a holder can hang: look again every few seconds
     let tick = q.clone();
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(3));
             let r = room();
-            tick.lock().unwrap().dispatch(crate::guard::now_ms(), r);
+            let now = crate::guard::now_ms();
+            let pid = tick.lock().unwrap().holder.as_ref().map(|h| h.pid);
+            let cpu = pid.and_then(cpu_pct); // ps runs outside the lock
+            let mut q = tick.lock().unwrap();
+            if q.holder.as_ref().map(|h| h.pid) == pid
+                && let Some(msg) = q.check_stall(now, cpu)
+            {
+                crate::guard::log(&msg);
+            }
+            q.dispatch(now, r);
         }
     });
     for conn in listener.incoming().flatten() {
@@ -526,6 +601,45 @@ mod tests {
             room_in(&r(73, 600.0, 14.0)),
             Err("swap 0.6 GB free (needs 0.7 GB), disk 14 GB free (needs 20 GB)".into())
         );
+    }
+
+    #[test]
+    fn a_hung_holder_gives_the_slot_on_only_when_far_over_and_idle() {
+        let mut q = Queue::default();
+        q.join(4, 7, "app|testDebugUnitTest", "app: testDebugUnitTest", 0, None); // est 300 s
+        q.dispatch(0, Ok(()));
+        let next = q.join(4, 8, "app|assembleDebug", "app: assembleDebug", 1, None);
+        let min = 60_000;
+        // idle from the start, but not yet 3 times over its estimate (15 min)
+        assert_eq!(q.check_stall(0, Some(1.0)), None);
+        assert_eq!(q.check_stall(14 * min, Some(1.0)), None, "idle 14 min, 14 min held: not over");
+        // busy again: the idle clock starts over
+        assert_eq!(q.check_stall(16 * min, Some(80.0)), None, "busy: never stalled");
+        assert_eq!(q.check_stall(17 * min, Some(2.0)), None);
+        assert_eq!(q.check_stall(31 * min, Some(2.0)), None, "idle 14 min only");
+        assert_eq!(q.check_stall(31 * min, None), None, "unreadable CPU counts as busy");
+        assert_eq!(q.check_stall(32 * min, Some(2.0)), None, "the idle clock restarted at 32");
+        let msg = q.check_stall(47 * min, Some(2.0)).expect("over and idle 15 min: stalled");
+        assert!(msg.contains("app: testDebugUnitTest · pid 7") && msg.contains("not stopped"), "{msg}");
+        assert!(q.holder.is_none() && q.stalled.len() == 1);
+        assert_eq!(q.dispatch(47 * min, Ok(())), Some(next), "the next build takes the slot");
+        assert!(q.plan(47 * min).iter().any(|l| l.starts_with("Stalled: app: testDebugUnitTest · pid 7")));
+        // the hung build ends at last: it leaves the stalled list, no history, the new holder stays
+        q.leave(1, 60 * min);
+        assert!(q.stalled.is_empty() && q.history.is_empty());
+        assert_eq!(q.holder.as_ref().map(|h| h.id), Some(next));
+    }
+
+    #[test]
+    fn an_idle_holder_within_three_estimates_keeps_the_slot() {
+        let mut q = Queue::default();
+        q.history.insert("app|bundleRelease".into(), vec![1200]); // usually 20 min
+        q.join(2, 7, "app|bundleRelease", "app: bundleRelease", 0, None);
+        q.dispatch(0, Ok(()));
+        let min = 60_000;
+        assert_eq!(q.check_stall(0, Some(0.0)), None);
+        assert_eq!(q.check_stall(59 * min, Some(0.0)), None, "idle 59 min but under 3 estimates");
+        assert!(q.check_stall(61 * min, Some(0.0)).is_some(), "over 3 estimates and idle");
     }
 
     #[test]

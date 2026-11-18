@@ -17,10 +17,13 @@ quick builds (2 minutes or less), then `MAC_GUARD_PRIORITY=high`, release/bundle
 install/device tests, others, low; then the shorter estimate, then arrival; every 15 minutes of
 waiting moves a build up one class. Estimates are the median of the last five runs
 (`~/.mac-guard/history.tsv`). `mac-guard queue` and the menu show the plan with start and end
-times. Light builds (compile, unit tests, lint, debug assemble, IDE sync) never wait. Memory gate: the
+times. Only an IDE sync (no tasks) and small admin tasks (help, tasks, clean) skip the queue. Memory gate: the
 next build takes a free slot only while the Mac has 30% memory, 0.7 GB swap room and 20 GB disk free
 (the plan shows "Waiting for room: ..."); after 20 minutes of waiting it starts anyway. A
-running build is never paused or stopped by it. If
+running build is never paused or stopped by it. A hung holder (3 times over its estimate and
+under 10% CPU for 15 minutes, e.g. a test that never ends or a build whose client was stopped while
+its daemon still runs it) gives the slot to the next build; it is not stopped, the log names it and
+the plan lists it as "Stalled: ...". If
 mac-guard is not running, builds run without the queue. Off switch: `touch ~/.mac-guard/slot-off`.
 
 A socket and not files: Gradle counts every file its build logic reads while configuring (even
