@@ -451,11 +451,14 @@ fn main() {
             // the queue alone, without the menu bar (tests)
             let dir = guard::slot_dir();
             let q = queue::Queue::with_history(dir.join("history.tsv"));
+            // stopped by a signal: resume what it paused first
+            let stopped: queue::Stopped = Default::default();
+            queue::resume_on_quit_signals(stopped.clone(), dir.clone());
             if let Err(e) = queue::serve(
                 &dir,
                 std::sync::Arc::new(std::sync::Mutex::new(q)),
                 queue::room,
-                Default::default(),
+                stopped,
             ) {
                 eprintln!("cannot serve the build queue: {e}");
                 std::process::exit(1);
@@ -494,6 +497,8 @@ fn main() {
     // what the queue stopped for memory: the guard resumes it when it quits
     let stopped: queue::Stopped = Default::default();
     let guard_stopped = stopped.clone();
+    // stopped by a signal (launchctl, logout): resume what it paused first
+    queue::resume_on_quit_signals(stopped.clone(), dir.clone());
     std::thread::spawn(move || {
         if let Err(e) = queue::serve(&dir, served, queue::room, stopped) {
             guard::log(&format!("build queue not served: {e}"));

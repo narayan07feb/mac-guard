@@ -13,6 +13,7 @@
 #      (MAC_GUARD_ROOM_FILE stands in for this Mac's memory, so real memory never blocks the test)
 #   9. one daemon, an included build and the configuration cache: each build ends, the slot is free
 #  10. memory budget: two small builds run at once when they fit (MAC_GUARD_ROOM_FILE: `mem <MB>`)
+#  11. SIGTERM to the queue server resumes what it paused (a stand-in Gradle daemon)
 # Usage: tests/slot-test.sh   (GRADLE=/path/to/bin/gradle to pick a Gradle; default: newest wrapper)
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -218,5 +219,20 @@ wait $J1
 apart m1.log m2.log && r=no || r=ok
 check $r "they ran at the same time"
 echo "mem 1000" > "$T/room"
+
+echo "11. stopped by a signal: what it paused runs again"
+# a stand-in Gradle daemon (its command says GradleDaemon), stopped as a memory pause would, and
+# listed where a pause writes it; a second queue server on its own folder gets SIGTERM
+D2="$T/slot11"; mkdir -p "$D2"
+bash -c 'exec -a GradleDaemon sleep 120' & FAKE=$!
+sleep 0.5; kill -STOP $FAKE
+echo "$FAKE" > "$D2/queue-paused"
+MAC_GUARD_DIR="$D2" "$ROOT/target/debug/mac-guard" serve & S2=$!
+while [ ! -S "$D2/q.sock" ]; do sleep 0.2; done
+kill -TERM $S2; sleep 2
+state=$(ps -o stat= -p $FAKE | cut -c1)
+[ "$state" != "T" ] && r=ok || r=no; check $r "the paused build runs again (state $state)"
+ps -p $S2 > /dev/null && r=no || r=ok; check $r "the server ended"
+kill $FAKE 2>/dev/null
 
 if [ "$fails" = 0 ]; then echo "PASS"; else echo "FAIL ($fails), logs in $T"; exit 1; fi

@@ -31,7 +31,9 @@ newest build, a hung one included (SIGSTOP to its tree; the Kotlin daemon too wh
 Gradle build, so an IDE sharing that daemon waits as well), one every 30 s, and resumes the oldest
 paused first once memory is normal and it has been paused at least 30 s; "Paused: <build> (memory)" in the plan, each pause
 and resume in the log. A build is never paused more than 20 minutes (then it resumes and new
-builds wait instead) and never killed. A hung build (its gradlew client ended, or 3 times over its
+builds wait until memory has been normal for 2 minutes) and never killed. Quitting mac-guard, or
+stopping it with a signal (launchctl, logout), resumes what it paused; after a crash its next start
+does. A hung build (its gradlew client ended, or 3 times over its
 estimate and idle in 80% of 15 minutes of readings) gives its place on; it is not stopped, the log
 names it and the plan lists it as "Stalled: ...". If
 mac-guard is not running, builds run without the queue. Off switch: `touch ~/.mac-guard/slot-off`.
