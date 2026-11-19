@@ -232,6 +232,8 @@ while [ ! -S "$D2/q.sock" ]; do sleep 0.2; done
 kill -TERM $S2; sleep 2
 state=$(ps -o stat= -p $FAKE | cut -c1)
 [ "$state" != "T" ] && r=ok || r=no; check $r "the paused build runs again (state $state)"
+grep -q "stopped by a signal" "$D2/mac-guard.log" && r=ok || r=no
+check $r "it logged in its own folder (never the Mac's real log)"
 ps -p $S2 > /dev/null && r=no || r=ok; check $r "the server ended"
 kill $FAKE 2>/dev/null
 

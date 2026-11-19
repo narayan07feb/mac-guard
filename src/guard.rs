@@ -331,7 +331,11 @@ pub fn home() -> PathBuf {
 }
 
 pub fn log_path() -> PathBuf {
-    home().join("Library/Logs/mac-guard.log")
+    // a test's own folder (MAC_GUARD_DIR) keeps its log too: never the Mac's real log
+    match std::env::var_os("MAC_GUARD_DIR") {
+        Some(d) => PathBuf::from(d).join("mac-guard.log"),
+        None => home().join("Library/Logs/mac-guard.log"),
+    }
 }
 
 fn state_path() -> PathBuf {

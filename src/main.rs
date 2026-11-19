@@ -453,7 +453,7 @@ fn main() {
             let q = queue::Queue::with_history(dir.join("history.tsv"));
             // stopped by a signal: resume what it paused first
             let stopped: queue::Stopped = Default::default();
-            queue::resume_on_quit_signals(stopped.clone(), dir.clone());
+            queue::resume_on_quit_signals(stopped.clone(), dir.clone(), false);
             if let Err(e) = queue::serve(
                 &dir,
                 std::sync::Arc::new(std::sync::Mutex::new(q)),
@@ -498,7 +498,7 @@ fn main() {
     let stopped: queue::Stopped = Default::default();
     let guard_stopped = stopped.clone();
     // stopped by a signal (launchctl, logout): resume what it paused first
-    queue::resume_on_quit_signals(stopped.clone(), dir.clone());
+    queue::resume_on_quit_signals(stopped.clone(), dir.clone(), true);
     std::thread::spawn(move || {
         if let Err(e) = queue::serve(&dir, served, queue::room, stopped) {
             guard::log(&format!("build queue not served: {e}"));

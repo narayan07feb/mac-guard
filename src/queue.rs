@@ -27,7 +27,7 @@
 //! build outside the queue or a hung one counts as low), is paused: SIGSTOP to its process tree,
 //! and to the Kotlin daemon when it is the only build (an IDE sharing it waits too). One every 30 s
 //! while the risk lasts; once memory is normal, the oldest paused (paused at least 30 s) is resumed
-//! first, one every 30 s. No new build starts while one is paused. A build paused 20
+//! first, one every 30 s. No new build starts while one is paused (in the queue or outside it). A build paused 20
 //! minutes is resumed anyway and new builds wait for room instead. Builds are never killed; a
 //! guard that stopped resumes what it left paused (`queue-paused`).
 //!
@@ -272,7 +272,10 @@ pub fn default_mem(key: &str) -> f64 {
     let k = key.rsplit('|').next().unwrap_or(key).to_lowercase();
     if key == CLEAN_KEY {
         0.0
-    } else if k.contains("test") {
+    } else if k
+        .split(['_', ' ', ':'])
+        .any(|w| w.starts_with("test") || w.ends_with("tests") || w.contains("unittest"))
+    {
         7168.0
     } else if k.contains("assemble") || k.contains("bundle") {
         5120.0
@@ -300,8 +303,13 @@ fn median(runs: &[u64]) -> Option<u64> {
 /// When a running build should end: its start, its pauses and its estimate; one over its estimate
 /// ends soon, not now.
 fn end_of(e: &Entry, now: u64) -> u64 {
+    raw_end(e, now).max(now + 60_000)
+}
+
+/// Its start, its pauses (also the one now) and its estimate.
+fn raw_end(e: &Entry, now: u64) -> u64 {
     let pause_now = e.paused_at.map_or(0, |t| now.saturating_sub(t));
-    (e.since + e.paused_ms + pause_now + e.est * 1000).max(now + 60_000)
+    e.since + e.paused_ms + pause_now + e.est * 1000
 }
 
 /// A paused build goes on: its pause does not count as run time, and its stall readings start
@@ -443,16 +451,20 @@ impl Queue {
     }
 
     /// Whether `w` may start now.
+    /// A build is paused for memory: running, hung or outside the queue.
+    fn any_paused(&self) -> bool {
+        self.running
+            .iter()
+            .chain(&self.stalled)
+            .any(|e| e.paused_at.is_some())
+            || self.outside.iter().any(|o| o.paused_at.is_some())
+    }
+
     fn fits(&self, w: &Entry, b: &Budget, now: u64) -> bool {
         if w.key == CLEAN_KEY {
             return true; // frees disk and builds nothing
         }
-        if self
-            .running
-            .iter()
-            .chain(&self.stalled)
-            .any(|e| e.paused_at.is_some())
-        {
+        if self.any_paused() {
             return false; // memory ran out: nothing new while a build is paused
         }
         let waited = now.saturating_sub(w.since) >= GATE_MAX_MS;
@@ -573,7 +585,7 @@ impl Queue {
             let Some(i) = pick else {
                 self.held_for = if self.hold {
                     Some("builds were paused for memory; waiting for room".into())
-                } else if self.running.iter().any(|e| e.paused_at.is_some()) {
+                } else if self.any_paused() {
                     Some("a build is paused for memory".into())
                 } else {
                     match &b.room {
@@ -946,7 +958,7 @@ impl Queue {
                 ));
                 continue;
             }
-            let end = h.since + h.est * 1000;
+            let end = raw_end(h, now);
             // its gradlew client, when known: the slot is freed when that ends
             let client = h.client.map_or(String::new(), |c| format!(" · client {c}"));
             let when = if end > now {
@@ -1003,9 +1015,10 @@ impl Queue {
             let Some(e) = self.waiting.iter().find(|e| e.id == *id) else {
                 continue;
             };
-            let paused = self.running.iter().any(|e| e.paused_at.is_some());
             let why = match &s.after {
-                _ if paused || self.hold => " (after the memory pause)".to_string(),
+                _ if self.any_paused() || self.hold => " (after the memory pause)".to_string(),
+                // nothing runs and the Mac is short: it starts when there is room
+                _ if !self.real_running() && b.room.is_err() => " (when there is room)".to_string(),
                 Some((name, freed)) => format!(" (after {name} ends, frees ~{:.1} GB)", gb(*freed)),
                 None => String::new(),
             };
@@ -1351,7 +1364,9 @@ extern "C" fn on_quit_signal(_: libc::c_int) {
 /// On SIGTERM, SIGINT or SIGHUP: resume everything the queue (and the guard) paused, then exit.
 /// A build is never left stopped because mac-guard was stopped. (SIGKILL cannot be caught: the
 /// next start resumes what `queue-paused` lists; launchd restarts mac-guard.)
-pub fn resume_on_quit_signals(stopped: Stopped, dir: PathBuf) {
+/// `guard`: the menu-bar app also resumes what its guard paused (`~/.mac-guard/paused`); the
+/// headless server (tests) never touches that file.
+pub fn resume_on_quit_signals(stopped: Stopped, dir: PathBuf, guard: bool) {
     for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         unsafe {
             libc::signal(s, on_quit_signal as *const () as libc::sighandler_t);
@@ -1367,7 +1382,9 @@ pub fn resume_on_quit_signals(stopped: Stopped, dir: PathBuf) {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 resume_everything(&mut s, "mac-guard was stopped");
                 resume_left(&dir);
-                crate::guard::resume_saved();
+                if guard {
+                    crate::guard::resume_saved();
+                }
                 crate::guard::log("stopped by a signal: resumed what was paused");
                 std::process::exit(0);
             }
@@ -1412,8 +1429,9 @@ pub fn serve(
                 save_paused(&tick_dir, &s);
                 let mut q = lock(&tick_q);
                 let q = &mut *q;
+                let now = crate::guard::now_ms();
                 for e in q.running.iter_mut().chain(q.stalled.iter_mut()) {
-                    e.paused_at = None;
+                    resume_entry(e, now);
                 }
                 for o in &mut q.outside {
                     o.paused_at = None;
@@ -2026,6 +2044,14 @@ mod tests {
     fn the_default_memory_looks_at_the_tasks_not_the_project_name() {
         assert_eq!(default_mem("attestation|assembleDebug"), 5120.0);
         assert_eq!(default_mem("contest-app|lintDebug"), 2048.0);
+        assert_eq!(
+            default_mem("app|assembleDebugAndroidTest"),
+            5120.0,
+            "an assemble, not a unit test"
+        );
+        assert_eq!(default_mem("app|latestRelease"), 4096.0);
+        assert_eq!(default_mem("app|allTests_test"), 7168.0);
+        assert_eq!(default_mem("app|:feature:x:testDebugUnitTest"), 7168.0);
     }
 
     #[test]
@@ -2213,6 +2239,49 @@ mod tests {
             end_of(e, 4 * min),
             8 * min,
             "paused 3 min: ends 3 min later"
+        );
+    }
+
+    #[test]
+    fn an_outside_build_s_pause_holds_new_builds_and_the_plan_says_why() {
+        let mut q = Queue::default();
+        q.pressure(10_000, true, false, &[(20, "ide".into(), true)]);
+        q.join(4, 30, "n|lintDebug", "n", 11_000, None);
+        assert!(q.dispatch(12_000, &Budget::plenty()).is_empty());
+        assert_eq!(q.held_for.as_deref(), Some("a build is paused for memory"));
+        let plan = q.plan(12_000, &tight());
+        assert!(
+            plan.iter().any(|l| l.contains("(after the memory pause)")),
+            "{plan:?}"
+        );
+        // a paused, then resumed build's line counts its pause
+        let mut p = Queue::default();
+        running(&mut p, 4, 11, 0); // 5 min
+        p.pressure(60_000, true, false, &[]);
+        p.pressure(60_000 + 4 * 60_000, false, true, &[]); // resumed after 4 min
+        let line = &p.plan(6 * 60_000, &tight())[0];
+        assert!(
+            line.contains(&format!("ends ~{}", clock(9 * 60_000))),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn with_nothing_running_and_no_room_the_plan_says_when_there_is_room() {
+        let mut q = Queue::default();
+        q.join(4, 30, "n|lintDebug", "n", 0, None);
+        let low = Budget {
+            avail_mb: 0.0,
+            room: Err("memory 25% free (needs 30%)".into()),
+            space_ok: true,
+        };
+        q.dispatch(1, &low);
+        let plan = q.plan(1, &low);
+        assert!(
+            plan.iter().any(
+                |l| l.starts_with("Next 1: n · starts ~") && l.contains("(when there is room)")
+            ),
+            "{plan:?}"
         );
     }
 
