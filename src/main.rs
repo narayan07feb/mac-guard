@@ -125,6 +125,7 @@ fn guard_thread(
     proxy: EventLoopProxy<Ev>,
     cmds: Receiver<Cmd>,
     q: std::sync::Arc<std::sync::Mutex<queue::Queue>>,
+    stopped: queue::Stopped,
 ) {
     guard::resume_saved();
     guard::log("started");
@@ -181,6 +182,12 @@ fn guard_thread(
             }
             Ok(Cmd::Quit) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 guard::resume_all(&mut s, "guard quit");
+                // and what the queue paused for memory
+                let mut st = stopped
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                queue::resume_everything(&mut st, "guard quit");
+                queue::resume_left(&guard::slot_dir());
                 guard::log("stopped");
                 std::process::exit(0);
             }
@@ -447,6 +454,7 @@ fn main() {
                 &dir,
                 std::sync::Arc::new(std::sync::Mutex::new(q)),
                 queue::room,
+                Default::default(),
             ) {
                 eprintln!("cannot serve the build queue: {e}");
                 std::process::exit(1);
@@ -482,14 +490,17 @@ fn main() {
         dir.join("history.tsv"),
     )));
     let served = q.clone();
+    // what the queue stopped for memory: the guard resumes it when it quits
+    let stopped: queue::Stopped = Default::default();
+    let guard_stopped = stopped.clone();
     std::thread::spawn(move || {
-        if let Err(e) = queue::serve(&dir, served, queue::room) {
+        if let Err(e) = queue::serve(&dir, served, queue::room, stopped) {
             guard::log(&format!("build queue not served: {e}"));
         }
     });
     std::thread::spawn(autoclean::list_idle_worktrees);
     let (tx, rx) = channel();
-    std::thread::spawn(move || guard_thread(proxy, rx, q));
+    std::thread::spawn(move || guard_thread(proxy, rx, q, guard_stopped));
     let mut app = App {
         tray: None,
         shown: None,
