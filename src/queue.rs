@@ -18,9 +18,15 @@
 //!
 //! Stalled holder: a build gives the slot back when its connection closes, but a build that hangs
 //! (a test that never ends, a build whose client was stopped while its daemon still runs it) keeps
-//! it open for hours (18 Nov: 3 h). When the holder is 3 times over its estimate and has used under
-//! 10 % CPU for 15 minutes, it moves to the stalled list and the next build takes the slot. It is
-//! never stopped; when it ends at last, its connection closes as usual.
+//! it open for hours (18 Nov: 3 h; 19 Nov: 9 h). It moves to the stalled list, and the next build
+//! takes the slot, when the `gradlew` client that started it has ended (the daemon may live on with
+//! the connection open), or when it is 3 times over its estimate and at least 80 % of its CPU
+//! readings in the last 15 minutes were under 10 % (a shared daemon has short spikes). It is never
+//! stopped; when it ends at last, its connection closes as usual.
+//!
+//! One daemon runs one build at a time: a JOIN from the holder's own pid is the same build (a
+//! second copy of the init script's class, 19 Nov) or the daemon's next build, so it shares the
+//! slot at once instead of waiting behind itself.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -41,6 +47,11 @@ pub const CLEAN_KEY: &str = "mac-guard-clean";
 pub const STALL_OVER: u64 = 3;
 pub const STALL_IDLE_PCT: f64 = 10.0;
 pub const STALL_IDLE_MS: u64 = 15 * 60 * 1000;
+/// Share of the readings in STALL_IDLE_MS that must be idle.
+pub const STALL_IDLE_SHARE: f64 = 0.8;
+/// A holder whose `gradlew` client has been gone this long gives the slot on (its connection
+/// usually closes first, as the build ends).
+pub const CLIENT_GONE_MS: u64 = 10 * 1000;
 
 #[derive(Debug)]
 pub struct Entry {
@@ -53,8 +64,14 @@ pub struct Entry {
     pub est: u64,
     /// When it joined, or took the slot (ms since 1970).
     pub since: u64,
-    /// While it holds the slot: since when its CPU has stayed under STALL_IDLE_PCT.
-    idle_since: Option<u64>,
+    /// While it holds the slot: its CPU readings (when, idle), the last STALL_IDLE_MS of them.
+    samples: std::collections::VecDeque<(u64, bool)>,
+    /// When it took the slot's first reading.
+    sampled_from: Option<u64>,
+    /// The `gradlew` client that started it (None for an IDE build or when not found).
+    pub client: Option<i32>,
+    /// Since when that client has been gone.
+    client_gone: Option<u64>,
     /// Where `GO` goes; None in tests.
     stream: Option<UnixStream>,
 }
@@ -65,6 +82,8 @@ pub struct Queue {
     pub waiting: Vec<Entry>,
     /// Holders that hung and gave the slot on; still running, never stopped.
     pub stalled: Vec<Entry>,
+    /// Joins from the holder's own pid (the same daemon): they run at once, in the holder's slot.
+    pub sharers: Vec<Entry>,
     next_id: u64,
     /// key -> seconds it held the slot, oldest first
     pub history: HashMap<String, Vec<u64>>,
@@ -166,7 +185,7 @@ impl Queue {
             cls
         };
         self.next_id += 1;
-        self.waiting.push(Entry {
+        let mut e = Entry {
             id: self.next_id,
             pid,
             cls,
@@ -174,44 +193,104 @@ impl Queue {
             build: build.to_string(),
             est: known.unwrap_or(default_est(cls)),
             since: now,
-            idle_since: None,
+            samples: Default::default(),
+            sampled_from: None,
+            client: None,
+            client_gone: None,
             stream,
-        });
+        };
+        // the holder's own daemon: the same build, or its next one; never behind itself
+        if pid > 0 && self.holder.as_ref().is_some_and(|h| h.pid == pid) {
+            if let Some(s) = &mut e.stream {
+                let _ = writeln!(s, "GO est={}", e.est);
+            }
+            self.sharers.push(e);
+            return self.next_id;
+        }
+        self.waiting.push(e);
         self.next_id
+    }
+
+    /// Whether build `id` shares the holder's slot (it got `GO` at once).
+    pub fn shares(&self, id: u64) -> bool {
+        self.sharers.iter().any(|e| e.id == id)
     }
 
     /// Called every few seconds with the holder's CPU (None when it cannot be read). A holder
     /// STALL_OVER times over its estimate that stayed idle for STALL_IDLE_MS moves to `stalled`, so
     /// the next build can start. Returns the log line when that happens.
-    pub fn check_stall(&mut self, now: u64, cpu: Option<f64>) -> Option<String> {
+    pub fn check_stall(
+        &mut self,
+        now: u64,
+        cpu: Option<f64>,
+        client_alive: Option<bool>,
+    ) -> Option<String> {
         let h = self.holder.as_mut()?;
-        match cpu {
-            Some(c) if c < STALL_IDLE_PCT => {
-                h.idle_since.get_or_insert(now);
+        // its gradlew client ended, and the connection stayed open: nothing waits for this build
+        match client_alive {
+            Some(false) => {
+                h.client_gone.get_or_insert(now);
             }
-            _ => h.idle_since = None,
+            _ => h.client_gone = None,
         }
+        let client_gone = h
+            .client_gone
+            .is_some_and(|g| now.saturating_sub(g) >= CLIENT_GONE_MS);
+        // unreadable CPU counts as busy
+        h.samples
+            .push_back((now, cpu.is_some_and(|c| c < STALL_IDLE_PCT)));
+        h.sampled_from.get_or_insert(now);
+        while h
+            .samples
+            .front()
+            .is_some_and(|(t, _)| now.saturating_sub(*t) > STALL_IDLE_MS)
+        {
+            h.samples.pop_front();
+        }
+        let watched = h
+            .sampled_from
+            .is_some_and(|f| now.saturating_sub(f) >= STALL_IDLE_MS);
+        let idle_share =
+            h.samples.iter().filter(|(_, i)| *i).count() as f64 / h.samples.len().max(1) as f64;
         let over = now.saturating_sub(h.since) > STALL_OVER * h.est * 1000;
-        let idle = h.idle_since.is_some_and(|s| now.saturating_sub(s) >= STALL_IDLE_MS);
-        if !(over && idle) {
+        let idle = watched && idle_share >= STALL_IDLE_SHARE;
+        if !(client_gone || over && idle) {
             return None;
         }
         let h = self.holder.take().unwrap();
+        let why = if client_gone {
+            "its gradlew client ended".to_string()
+        } else {
+            format!(
+                "estimate {} min, idle {:.0} % of the last 15 min",
+                h.est.div_ceil(60),
+                idle_share * 100.0
+            )
+        };
         let msg = format!(
-            "stalled build gave the slot on (not stopped): {} · pid {} · {} min in the slot, estimate {} min, idle {} min",
+            "stalled build gave the slot on (not stopped): {} · pid {} · {} min in the slot, {why}",
             h.build,
             h.pid,
             now.saturating_sub(h.since) / 60_000,
-            h.est.div_ceil(60),
-            now.saturating_sub(h.idle_since.unwrap_or(now)) / 60_000
         );
         self.stalled.push(h);
+        // a build of the same daemon running in its slot takes it over
+        if let Some(i) = self
+            .sharers
+            .iter()
+            .position(|e| e.pid == self.stalled.last().unwrap().pid)
+        {
+            let mut e = self.sharers.remove(i);
+            e.since = now;
+            self.holder = Some(e);
+        }
         Some(msg)
     }
 
     /// A connection closed: a waiting build left, or the holder ended (its time is recorded).
     pub fn leave(&mut self, id: u64, now: u64) {
         self.waiting.retain(|e| e.id != id);
+        self.sharers.retain(|e| e.id != id);
         self.stalled.retain(|e| e.id != id); // a hung build ended at last: no history, its time says nothing
         if self.holder.as_ref().is_some_and(|h| h.id == id) {
             let h = self.holder.take().unwrap();
@@ -224,6 +303,12 @@ impl Queue {
                     .open(f)
             {
                 let _ = writeln!(file, "{}\t{held}\t{}", h.key, now / 1000);
+            }
+            // a build of the same daemon still running in its slot keeps the slot
+            if let Some(i) = self.sharers.iter().position(|e| e.pid == h.pid) {
+                let mut e = self.sharers.remove(i);
+                e.since = now;
+                self.holder = Some(e);
             }
         }
     }
@@ -259,7 +344,9 @@ impl Queue {
             };
             let mut e = self.waiting.remove(at);
             e.since = now;
-            e.idle_since = None;
+            e.samples.clear();
+            e.sampled_from = None;
+            e.client_gone = None;
             let sent = match &mut e.stream {
                 Some(s) => writeln!(s, "GO est={}", e.est).is_ok(),
                 None => true,
@@ -279,15 +366,20 @@ impl Queue {
         if let Some(h) = &self.holder {
             let end = h.since + h.est * 1000;
             at = end.max(now);
+            // its gradlew client, when known: the slot is freed when that ends
+            let client = h.client.map_or(String::new(), |c| format!(" · client {c}"));
             lines.push(if end > now {
                 format!(
-                    "Building: {} · pid {} · ends ~{}",
+                    "Building: {} · pid {}{client} · ends ~{}",
                     h.build,
                     h.pid,
                     clock(end)
                 )
             } else {
-                format!("Building: {} · pid {} · over its estimate", h.build, h.pid)
+                format!(
+                    "Building: {} · pid {}{client} · over its estimate",
+                    h.build, h.pid
+                )
             });
         }
         for s in &self.stalled {
@@ -342,6 +434,51 @@ fn cpu_pct(pid: i32) -> Option<f64> {
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
+/// The process is still there.
+fn alive(pid: i32) -> bool {
+    std::process::Command::new("ps")
+        .args(["-p", &pid.to_string()])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// The newest `gradlew` (or `gradle`) client whose working folder is `dir`: the one that started
+/// the build that joins now. None for an IDE build (no client) or when it cannot be read.
+fn client_in(dir: &str) -> Option<i32> {
+    if dir.is_empty() {
+        return None;
+    }
+    let out = std::process::Command::new("pgrep")
+        .args(["-f", "gradle-wrapper.jar|org.gradle.launcher.GradleMain"])
+        .output()
+        .ok()?;
+    let pids: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .map(String::from)
+        .collect();
+    if pids.is_empty() {
+        return None;
+    }
+    // lsof -Fpn: `p<pid>` then `n<cwd>` for each
+    let out = std::process::Command::new("lsof")
+        .args(["-a", "-d", "cwd", "-Fpn", "-p", &pids.join(",")])
+        .output()
+        .ok()?;
+    let mut found = Vec::new();
+    let mut pid = None;
+    for l in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(p) = l.strip_prefix('p') {
+            pid = p.parse::<i32>().ok();
+        } else if let Some(n) = l.strip_prefix('n')
+            && n == dir
+            && let Some(p) = pid
+        {
+            found.push(p);
+        }
+    }
+    found.into_iter().max() // pids grow: the newest client
+}
+
 pub fn socket_path(dir: &Path) -> PathBuf {
     dir.join("q.sock")
 }
@@ -381,11 +518,18 @@ pub fn serve(
             std::thread::sleep(std::time::Duration::from_secs(3));
             let r = room();
             let now = crate::guard::now_ms();
-            let pid = tick.lock().unwrap().holder.as_ref().map(|h| h.pid);
-            let cpu = pid.and_then(cpu_pct); // ps runs outside the lock
+            let (pid, client) = tick
+                .lock()
+                .unwrap()
+                .holder
+                .as_ref()
+                .map_or((None, None), |h| (Some(h.pid), h.client));
+            // ps runs outside the lock
+            let cpu = pid.and_then(cpu_pct);
+            let client_alive = client.map(alive);
             let mut q = tick.lock().unwrap();
             if q.holder.as_ref().map(|h| h.pid) == pid
-                && let Some(msg) = q.check_stall(now, cpu)
+                && let Some(msg) = q.check_stall(now, cpu, client_alive)
             {
                 crate::guard::log(&msg);
             }
@@ -426,6 +570,8 @@ fn handle(conn: UnixStream, q: Arc<Mutex<Queue>>, room: fn() -> Result<(), Strin
     }
     let f = fields(first.trim_end());
     let r = room();
+    // its gradlew client, found before the lock (ps and lsof are slow)
+    let client = f.get("dir").and_then(|d| client_in(&d.replace("%20", " ")));
     let id = {
         let mut q = q.lock().unwrap();
         let pos = q.waiting.len() + usize::from(q.holder.is_some());
@@ -437,7 +583,12 @@ fn handle(conn: UnixStream, q: Arc<Mutex<Queue>>, room: fn() -> Result<(), Strin
             now,
             out.try_clone().ok(),
         );
-        if pos > 0 {
+        if let Some(e) = q.waiting.iter_mut().find(|e| e.id == id) {
+            e.client = client;
+        }
+        if q.shares(id) {
+            // runs at once in its daemon's slot
+        } else if pos > 0 {
             let ahead = q.holder.as_ref().map_or(String::new(), |h| h.build.clone());
             let _ = writeln!(out, "WAIT ahead={pos} holder={ahead}");
         } else if let Err(why) = &r {
@@ -604,30 +755,167 @@ mod tests {
     }
 
     #[test]
-    fn a_hung_holder_gives_the_slot_on_only_when_far_over_and_idle() {
+    fn a_long_lived_daemon_with_short_cpu_spikes_gives_the_slot_on() {
+        // 19 Nov: a Gradle daemon hung 9 h at 1-5 % CPU with a short spike every few minutes; one
+        // reading over 10 % restarted the old idle clock, so it never gave the slot on
         let mut q = Queue::default();
-        q.join(4, 7, "app|testDebugUnitTest", "app: testDebugUnitTest", 0, None); // est 300 s
+        q.join(
+            4,
+            7,
+            "app|testDebugUnitTest",
+            "app: testDebugUnitTest",
+            0,
+            None,
+        ); // est 300 s
         q.dispatch(0, Ok(()));
         let next = q.join(4, 8, "app|assembleDebug", "app: assembleDebug", 1, None);
         let min = 60_000;
-        // idle from the start, but not yet 3 times over its estimate (15 min)
-        assert_eq!(q.check_stall(0, Some(1.0)), None);
-        assert_eq!(q.check_stall(14 * min, Some(1.0)), None, "idle 14 min, 14 min held: not over");
-        // busy again: the idle clock starts over
-        assert_eq!(q.check_stall(16 * min, Some(80.0)), None, "busy: never stalled");
-        assert_eq!(q.check_stall(17 * min, Some(2.0)), None);
-        assert_eq!(q.check_stall(31 * min, Some(2.0)), None, "idle 14 min only");
-        assert_eq!(q.check_stall(31 * min, None), None, "unreadable CPU counts as busy");
-        assert_eq!(q.check_stall(32 * min, Some(2.0)), None, "the idle clock restarted at 32");
-        let msg = q.check_stall(47 * min, Some(2.0)).expect("over and idle 15 min: stalled");
-        assert!(msg.contains("app: testDebugUnitTest · pid 7") && msg.contains("not stopped"), "{msg}");
-        assert!(q.holder.is_none() && q.stalled.len() == 1);
-        assert_eq!(q.dispatch(47 * min, Ok(())), Some(next), "the next build takes the slot");
-        assert!(q.plan(47 * min).iter().any(|l| l.starts_with("Stalled: app: testDebugUnitTest · pid 7")));
+        let spiky = |m: u64| if m % 6 == 5 { Some(25.0) } else { Some(2.0) }; // 1 in 6 busy
+        let mut stalled = None;
+        for m in 0..60 {
+            if let Some(msg) = q.check_stall(m * min, spiky(m), None) {
+                stalled = Some((m, msg));
+                break;
+            }
+        }
+        let (m, msg) = stalled.expect("a spiky idle holder gives the slot on");
+        assert!(
+            (15..=16).contains(&m),
+            "over 3 estimates (15 min) and watched 15 min: {m}"
+        );
+        assert!(
+            msg.contains("app: testDebugUnitTest · pid 7") && msg.contains("not stopped"),
+            "{msg}"
+        );
+        assert_eq!(
+            q.dispatch(m * min, Ok(())),
+            Some(next),
+            "the next build takes the slot"
+        );
+        assert!(
+            q.plan(m * min)
+                .iter()
+                .any(|l| l.starts_with("Stalled: app: testDebugUnitTest · pid 7"))
+        );
         // the hung build ends at last: it leaves the stalled list, no history, the new holder stays
-        q.leave(1, 60 * min);
+        q.leave(1, 70 * min);
         assert!(q.stalled.is_empty() && q.history.is_empty());
         assert_eq!(q.holder.as_ref().map(|h| h.id), Some(next));
+    }
+
+    #[test]
+    fn a_working_holder_keeps_the_slot_however_long() {
+        let mut q = Queue::default();
+        q.join(
+            4,
+            7,
+            "app|testDebugUnitTest",
+            "app: testDebugUnitTest",
+            0,
+            None,
+        );
+        q.dispatch(0, Ok(()));
+        let min = 60_000;
+        // busy one reading in three (a third over 10 %): never 80 % idle
+        for m in 0..120 {
+            let cpu = if m % 3 == 0 { Some(60.0) } else { Some(2.0) };
+            assert_eq!(q.check_stall(m * min, cpu, Some(true)), None, "minute {m}");
+        }
+        // unreadable CPU counts as busy
+        let mut q = Queue::default();
+        q.join(
+            4,
+            7,
+            "app|testDebugUnitTest",
+            "app: testDebugUnitTest",
+            0,
+            None,
+        );
+        q.dispatch(0, Ok(()));
+        for m in 0..60 {
+            assert_eq!(q.check_stall(m * min, None, None), None);
+        }
+    }
+
+    #[test]
+    fn a_holder_whose_gradlew_client_ended_gives_the_slot_on_even_within_its_estimate() {
+        let mut q = Queue::default();
+        q.history.insert("app|testDebugUnitTest".into(), vec![3600]); // usually an hour
+        q.join(
+            4,
+            7,
+            "app|testDebugUnitTest",
+            "app: testDebugUnitTest",
+            0,
+            None,
+        );
+        q.dispatch(0, Ok(()));
+        q.holder.as_mut().unwrap().client = Some(2333);
+        let next = q.join(4, 8, "app|assembleDebug", "app: assembleDebug", 1, None);
+        let s = 1000;
+        assert_eq!(
+            q.check_stall(60 * s, Some(50.0), Some(true)),
+            None,
+            "client there"
+        );
+        assert_eq!(
+            q.check_stall(63 * s, Some(50.0), Some(false)),
+            None,
+            "gone for a moment"
+        );
+        assert_eq!(
+            q.check_stall(66 * s, Some(50.0), Some(true)),
+            None,
+            "back: the clock restarts"
+        );
+        assert_eq!(q.check_stall(69 * s, Some(50.0), Some(false)), None);
+        let msg = q
+            .check_stall(79 * s, Some(50.0), Some(false))
+            .expect("client gone 10 s: the slot goes on, busy or not");
+        assert!(msg.contains("gradlew client ended"), "{msg}");
+        assert_eq!(q.dispatch(79 * s, Ok(())), Some(next));
+    }
+
+    #[test]
+    fn a_join_from_the_holder_s_own_daemon_shares_its_slot_at_once() {
+        // 19 Nov: a second copy of the init script's class in the same daemon joined again and
+        // waited behind its own build, holding a lock its build needed: a deadlock for 9 h
+        let mut q = Queue::default();
+        let first = q.join(
+            4,
+            81584,
+            "app|testDebugUnitTest",
+            "app: testDebugUnitTest",
+            0,
+            None,
+        );
+        q.dispatch(0, Ok(()));
+        let other = q.join(4, 9, "lib|assembleDebug", "lib: assembleDebug", 1, None);
+        let again = q.join(
+            4,
+            81584,
+            "app|testDebugUnitTest",
+            "app: testDebugUnitTest",
+            2,
+            None,
+        );
+        assert!(q.shares(again), "the same daemon: GO at once");
+        assert_eq!(q.waiting.len(), 1, "only the other daemon's build waits");
+        assert!(
+            !q.plan(2).iter().any(|l| l.contains("Next 2")),
+            "{:?}",
+            q.plan(2)
+        );
+        // the first connection closes (or leaked and the slot moved on): the sharer keeps the slot
+        q.leave(first, 10_000);
+        assert_eq!(q.holder.as_ref().map(|h| h.id), Some(again));
+        assert_eq!(
+            q.dispatch(10_000, Ok(())),
+            None,
+            "the other build still waits"
+        );
+        q.leave(again, 20_000);
+        assert_eq!(q.dispatch(20_000, Ok(())), Some(other));
     }
 
     #[test]
@@ -637,9 +925,23 @@ mod tests {
         q.join(2, 7, "app|bundleRelease", "app: bundleRelease", 0, None);
         q.dispatch(0, Ok(()));
         let min = 60_000;
-        assert_eq!(q.check_stall(0, Some(0.0)), None);
-        assert_eq!(q.check_stall(59 * min, Some(0.0)), None, "idle 59 min but under 3 estimates");
-        assert!(q.check_stall(61 * min, Some(0.0)).is_some(), "over 3 estimates and idle");
+        for m in 0..60 {
+            assert_eq!(
+                q.check_stall(m * min, Some(0.0), None),
+                None,
+                "under 3 estimates: {m}"
+            );
+        }
+        assert!(
+            q.check_stall(61 * min, Some(0.0), None).is_some(),
+            "over 3 estimates and idle"
+        );
+    }
+
+    #[test]
+    fn join_lines_carry_the_folder_with_its_spaces_encoded() {
+        let f = fields("JOIN cls=4 pid=7 key=a|t dir=/Users/n/My%20App build=a: t");
+        assert_eq!(f["dir"].replace("%20", " "), "/Users/n/My App");
     }
 
     #[test]
@@ -669,7 +971,13 @@ mod tests {
         }
         let join = |name: &str| {
             let mut s = UnixStream::connect(&path).unwrap();
-            writeln!(s, "JOIN cls=2 pid=1 key={name} build={name}").unwrap();
+            // one daemon per build: a pid of its own (the same pid would share the slot)
+            writeln!(
+                s,
+                "JOIN cls=2 pid={} key={name} build={name}",
+                100 + name.len()
+            )
+            .unwrap();
             s
         };
         let read = |s: &UnixStream| {

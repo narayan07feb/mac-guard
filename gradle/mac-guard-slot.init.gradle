@@ -39,6 +39,11 @@ import org.gradle.api.logging.Logger
 // One connection per build JVM, held from the first wait to the end of the build. Not in a build
 // service: with the configuration cache Gradle closes the configuration phase's services and makes
 // new ones for the tasks, which freed the slot between the two phases and let builds take turns.
+// Gradle may still load this class twice in one daemon (the settings phase and the task actions,
+// 19 Nov): the second copy has no connection and joins again. mac-guard gives a join from the
+// holder's own pid its turn at once, so that copy never waits behind its own build (it did, for
+// 9 h, holding the lock its build needed). Not in system properties: the configuration cache
+// records them as inputs and cannot store a socket.
 class MacGuard {
     static SocketChannel conn
 
@@ -59,14 +64,16 @@ class MacGuard {
         }
     }
 
-    static synchronized void take(String build, String key, int cls, Logger log) {
+    static synchronized void take(String build, String key, int cls, String folder, Logger log) {
         if (conn != null) return // already holding (or joined) for this build
         long start = System.currentTimeMillis()
         try {
             conn = SocketChannel.open(StandardProtocolFamily.UNIX)
             conn.connect(UnixDomainSocketAddress.of(dir().resolve("q.sock")))
             String pid = ProcessHandle.current().pid().toString()
-            conn.write(ByteBuffer.wrap("JOIN cls=$cls pid=$pid key=$key build=$build\n".getBytes(StandardCharsets.UTF_8)))
+            // the build's folder lets mac-guard find its gradlew client (spaces encoded)
+            String d = folder.replace(' ', '%20')
+            conn.write(ByteBuffer.wrap("JOIN cls=$cls pid=$pid key=$key dir=$d build=$build\n".getBytes(StandardCharsets.UTF_8)))
             boolean waited = false
             while (true) {
                 String l = line()
@@ -128,8 +135,11 @@ class MacGuardTake implements Action<Task> {
     final String build
     final String key
     final int cls
-    MacGuardTake(String build, String key, int cls) { this.build = build; this.key = key; this.cls = cls }
-    void execute(Task t) { MacGuard.take(build, key, cls, t.logger) }
+    final String folder
+    MacGuardTake(String build, String key, int cls, String folder) {
+        this.build = build; this.key = key; this.cls = cls; this.folder = folder
+    }
+    void execute(Task t) { MacGuard.take(build, key, cls, folder, t.logger) }
 }
 
 try {
@@ -153,11 +163,13 @@ try {
         String key = "$project|$tasks".replace(' ', '_')
         gradle.pluginManager.apply(MacGuardEnd)
         // queue configuration too: wait before the settings are read
-        gradle.beforeSettings { MacGuard.take(build, key, cls, logger) }
+        // the folder gradlew runs in (its client's working folder)
+        String folder = gradle.startParameter.currentDir.absolutePath
+        gradle.beforeSettings { MacGuard.take(build, key, cls, folder, logger) }
         // a configuration-cache hit skips the hook above: the first task waits instead (a no-op
         // when the slot is held already)
         gradle.allprojects { p ->
-            p.tasks.configureEach { t -> t.doFirst(new MacGuardTake(build, key, cls)) }
+            p.tasks.configureEach { t -> t.doFirst(new MacGuardTake(build, key, cls, folder)) }
         }
     }
 } catch (Throwable e) {

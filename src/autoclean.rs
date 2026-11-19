@@ -1,6 +1,7 @@
 //! Auto clean on low disk (owner 2026-11-15): when the disk has under 20 GB free, at most once in
 //! 6 hours, delete a fixed list of rebuildable things through the safe clean path
-//! (`clean::run`: the build queue at high priority, then no busy Gradle daemon).
+//! (`clean::run`: the build queue at high priority, at most 10 minutes, then no busy Gradle
+//! daemon).
 //!
 //! The list, nothing else: the Gradle build cache, old top-level transform caches, caches of
 //! Gradle versions no repo's wrapper uses (and no running Gradle uses), `build/` folders of the
@@ -346,7 +347,8 @@ pub fn run(args: &[String]) -> i32 {
         list.len()
     ));
     let paths: Vec<String> = list.iter().map(|p| p.display().to_string()).collect();
-    crate::clean::run(&paths)
+    // a hung build may hold the queue for hours: wait for a turn only so long
+    crate::clean::run_waiting(&paths, Some(crate::clean::AUTO_QUEUE_WAIT))
 }
 
 #[cfg(test)]

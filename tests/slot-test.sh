@@ -11,6 +11,7 @@
 #   7. only a task's own name counts; compile, bench and unit-test builds queue too
 #   8. memory gate: a queued build waits for room before it starts, an IDE sync never waits
 #      (MAC_GUARD_ROOM_FILE stands in for this Mac's memory, so real memory never blocks the test)
+#   9. one daemon, an included build and the configuration cache: each build ends, the slot is free
 # Usage: tests/slot-test.sh   (GRADLE=/path/to/bin/gradle to pick a Gradle; default: newest wrapper)
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -166,5 +167,43 @@ check $r "the heavy build said it waits for room"
 check $r "the heavy build read its settings only after the room came back"
 [ "$(at g2.log SETTINGS)" -lt "$opened" ] && r=ok || r=no
 check $r "the IDE sync did not wait for room"
+
+echo "9. a long-lived daemon, an included build and the configuration cache (19 Nov: 9 h hang)"
+# work-app's shape: build-logic is an included build, the configuration cache is on, and one
+# Gradle daemon runs build after build. Each build must end, and leave the slot free.
+mkdir -p "$T/incl/build-logic"
+cat > "$T/incl/build-logic/settings.gradle" <<'EOF'
+rootProject.name = "build-logic"
+EOF
+cat > "$T/incl/build-logic/build.gradle" <<'EOF'
+tasks.register("logic") { doLast { println "LOGIC" } }
+EOF
+cat > "$T/incl/settings.gradle" <<'EOF'
+rootProject.name = "incl"
+includeBuild("build-logic")
+EOF
+cat > "$T/incl/build.gradle" <<'EOF'
+tasks.register("testDebugUnitTest") {
+    dependsOn(gradle.includedBuild("build-logic").task(":logic"))
+    doLast { println "START ${System.currentTimeMillis()}"; Thread.sleep(2000); println "END ${System.currentTimeMillis()}" }
+}
+EOF
+drun() { # a build in a test daemon (its own Gradle home: never the Mac's daemons); ends itself 20 s idle
+  log=$1; shift
+  perl -e 'alarm 120; exec @ARGV' "$G" -p "$T/incl" --daemon -I "$INIT" -Dorg.gradle.jvmargs=-Xmx256m \
+    -Dorg.gradle.daemon.idletimeout=20000 --configuration-cache testDebugUnitTest "$@" > "$T/$log" 2>&1
+  echo "EXIT $? $(now)" >> "$T/$log"
+}
+drun d1.log
+[ "$(code d1.log)" = 0 ] && r=ok || r=no; check $r "the first build (storing the cache) ends"
+sleep 1
+[ "$("$ROOT/target/debug/mac-guard" queue)" = "Build queue: empty" ] && r=ok || r=no
+check $r "nothing holds the slot after it"
+drun d2.log
+[ "$(code d2.log)" = 0 ] && grep -q "Reusing configuration cache" "$T/d2.log" && r=ok || r=no
+check $r "a second build in the same daemon (cache hit) ends"
+sleep 1
+[ "$("$ROOT/target/debug/mac-guard" queue)" = "Build queue: empty" ] && r=ok || r=no
+check $r "nothing holds the slot after it either"
 
 if [ "$fails" = 0 ]; then echo "PASS"; else echo "FAIL ($fails), logs in $T"; exit 1; fi

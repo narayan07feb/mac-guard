@@ -38,6 +38,36 @@ pub fn size_mb(p: &Path) -> u64 {
 }
 
 pub fn run(args: &[String]) -> i32 {
+    run_waiting(args, None)
+}
+
+/// Auto clean waits for its turn in the build queue at most this long: a holder that hangs for
+/// hours (19 Nov: 9 h) must not keep a low disk from being cleaned. The quiet-daemon wait after it
+/// still keeps a working build's caches safe.
+pub const AUTO_QUEUE_WAIT: Duration = Duration::from_secs(10 * 60);
+
+/// Reads the queue's answers until `GO` (true), or until `max_wait` passes or the queue goes away
+/// (false).
+fn wait_turn(s: &UnixStream, max_wait: Option<Duration>) -> bool {
+    let _ = s.set_read_timeout(max_wait);
+    for l in BufReader::new(s).lines() {
+        let Ok(l) = l else { return false }; // timed out, or mac-guard went away
+        if l.starts_with("WAIT") {
+            println!(
+                "waiting for the build queue ({})",
+                l.trim_start_matches("WAIT ")
+            );
+        }
+        if l.starts_with("GO") {
+            let _ = s.set_read_timeout(None);
+            return true;
+        }
+    }
+    false
+}
+
+/// [`run`], waiting for the build queue at most `max_wait` (None: until its turn).
+pub fn run_waiting(args: &[String], max_wait: Option<Duration>) -> i32 {
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
     let mut paths = Vec::new();
     for a in args {
@@ -57,7 +87,7 @@ pub fn run(args: &[String]) -> i32 {
         return 2;
     }
     // our turn in the build queue, held until this command ends (if mac-guard runs)
-    let slot = UnixStream::connect(crate::queue::socket_path(&guard::slot_dir())).ok();
+    let mut slot = UnixStream::connect(crate::queue::socket_path(&guard::slot_dir())).ok();
     match &slot {
         Some(s) => {
             let mut w = s;
@@ -67,17 +97,13 @@ pub fn run(args: &[String]) -> i32 {
                 std::process::id(),
                 crate::queue::CLEAN_KEY
             );
-            for l in BufReader::new(s).lines() {
-                let Ok(l) = l else { break };
-                if l.starts_with("WAIT") {
-                    println!(
-                        "waiting for the build queue ({})",
-                        l.trim_start_matches("WAIT ")
-                    );
-                }
-                if l.starts_with("GO") {
-                    break;
-                }
+            if !wait_turn(s, max_wait) {
+                // no turn in time (a hung holder): leave the queue, still wait for quiet daemons
+                guard::log(
+                    "clean: no turn in the build queue in time, going on after quiet daemons",
+                );
+                println!("no turn in the build queue in time: going on once no build works");
+                slot = None;
             }
         }
         None => println!("mac-guard is not running: waiting only for running builds"),
@@ -130,6 +156,20 @@ pub fn run(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turn_comes_with_go_and_a_wait_ends_when_its_time_is_up() {
+        let (ours, mut queue) = UnixStream::pair().unwrap();
+        writeln!(queue, "WAIT ahead=1 holder=app: test").unwrap();
+        writeln!(queue, "GO").unwrap();
+        assert!(wait_turn(&ours, Some(Duration::from_secs(5))));
+        let (ours, mut queue) = UnixStream::pair().unwrap();
+        writeln!(queue, "WAIT ahead=1 holder=app: test").unwrap(); // and never GO
+        let t = std::time::Instant::now();
+        assert!(!wait_turn(&ours, Some(Duration::from_millis(300))));
+        assert!(t.elapsed() < Duration::from_secs(3), "gave up in time");
+        drop(queue);
+    }
 
     #[test]
     fn only_paths_deep_inside_home_are_allowed() {
