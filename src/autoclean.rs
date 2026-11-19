@@ -1,29 +1,32 @@
-//! Auto clean on low disk (owner 2026-11-15): when the disk has under 20 GB free, at most once in
-//! 6 hours, delete a fixed list of rebuildable things through the safe clean path
-//! (`clean::run`: the build queue at high priority, at most 10 minutes, then no busy Gradle
-//! daemon).
+//! Auto clean (owner 2026-11-15, extended 19 Nov: "these all things should be done by mac-guard
+//! by own"): when the disk has under 25 GB free (at most once in 6 hours, every 30 minutes under
+//! 8 GB), and once a week anyway, it deletes rebuildable things through the safe clean path
+//! (`clean::run`: the build queue at high priority, at most 10 minutes, then no busy Gradle daemon).
 //!
-//! The list, nothing else: the Gradle build cache, old top-level transform caches, caches of
-//! Gradle versions no repo's wrapper uses (and no running Gradle uses), `build/` folders of the
-//! ForgeByte game repos, and ci-local temp copies. Never `~/.gradle` itself, `modules-2` (jars a
-//! running build reads) or a worktree: worktrees are only listed (clean, idle 7+ days) for the
-//! owner to delete by hand. Low memory never triggers it: deleting files frees no memory.
-//! A build/ folder or ci copy changed in the last 2 hours is skipped (an APK may be about to be
-//! installed); caches are written by every build, so for them the quiet-daemon wait is the guard.
+//! The list, nothing else: Gradle build-cache entries older than 7 days, old top-level transform
+//! caches, caches and wrapper dists of Gradle versions no wrapper on disk and no running Gradle
+//! uses and unused 14+ days, Xcode DerivedData (not while Xcode runs), `build/` folders of the
+//! ForgeByte game repos (not changed in 2 h), ci-local temp copies, and (see `diskcare`) tool
+//! caches, `build/` and `.gradle/` of projects untouched 7+ days, and idle worktrees that pass
+//! every check. Never `~/.gradle` itself or `modules-2` (jars a running build reads). Low memory
+//! never triggers it: deleting files frees no memory.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
-pub const DISK_GB: f64 = 20.0;
+pub const DISK_GB: f64 = 25.0;
 pub const EVERY_S: u64 = 6 * 3600;
+/// Once a week even with room: old caches and idle projects add up.
+pub const WEEK_S: u64 = 7 * 86400;
+const CACHE_ENTRY_DAYS: u64 = 7;
+const VERSION_IDLE_DAYS: u64 = 14;
 /// Under this much free disk the 6-hour wait is skipped (owner 2026-11-16): swap and builds need room
 /// now. A run still waits URGENT_GAP_S after the last one, so a disk with nothing left to clean is not
 /// cleaned again and again.
 pub const URGENT_GB: f64 = 8.0;
 pub const URGENT_GAP_S: u64 = 30 * 60;
 const RECENT: Duration = Duration::from_secs(2 * 3600);
-const IDLE_DAYS: u64 = 7;
 
 fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_default())
@@ -104,11 +107,16 @@ fn is_version(name: &str) -> bool {
 /// What auto clean deletes now, in the fixed list's order.
 pub fn targets(home: &Path, now: SystemTime) -> Vec<PathBuf> {
     let caches = home.join(".gradle/caches");
-    let mut out = vec![caches.join("build-cache-1")];
+    let mut out = Vec::new();
     let used = versions_in_use(&[
         home.join("Documents/code"),
         home.join("Documents/ForgeByte"),
     ]);
+    let unused = |n: &str, dir: &Path| {
+        version_may_go(n, &used, || {
+            crate::diskcare::touched_within(dir, VERSION_IDLE_DAYS)
+        })
+    };
     if let Ok(rd) = std::fs::read_dir(&caches) {
         let mut names: Vec<String> = rd
             .flatten()
@@ -116,10 +124,32 @@ pub fn targets(home: &Path, now: SystemTime) -> Vec<PathBuf> {
             .collect();
         names.sort();
         for n in names {
-            if n.starts_with("transforms-") || (is_version(&n) && !used.contains(&n)) {
+            if n.starts_with("transforms-") || unused(&n, &caches.join(&n)) {
                 out.push(caches.join(n));
             }
         }
+    }
+    // wrapper dists: gradle-<version>-bin|all
+    let dists = home.join(".gradle/wrapper/dists");
+    for d in sorted_dirs(&dists) {
+        let n = d
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if let Some(v) = n.strip_prefix("gradle-").and_then(|r| r.split('-').next())
+            && unused(v, &d)
+        {
+            out.push(d);
+        }
+    }
+    // Xcode rebuilds DerivedData (not while it runs)
+    let xcode = crate::guard::processes()
+        .iter()
+        .any(|p| p.command.contains("Xcode.app/Contents/MacOS/Xcode"));
+    if !xcode {
+        out.extend(sorted_dirs(
+            &home.join("Library/Developer/Xcode/DerivedData"),
+        ));
     }
     // build/ next to a build.gradle(.kts), in each game repo (a folder with .git)
     let games = home.join("Documents/ForgeByte/games");
@@ -178,12 +208,51 @@ pub fn targets(home: &Path, now: SystemTime) -> Vec<PathBuf> {
     ]);
     ci.sort();
     out.extend(ci);
+    // build/ and .gradle/ of any project untouched for 7+ days with no build in it
+    let used = crate::diskcare::InUse::now();
+    for p in crate::diskcare::projects(&crate::diskcare::roots(home)) {
+        if crate::diskcare::project_kept(&p, &used).is_none() {
+            out.extend(crate::diskcare::outputs(&p));
+        }
+    }
+    out.sort();
+    out.dedup();
     out.into_iter()
         .filter(|p| p.exists() && safe(p, home).is_ok())
         // a cache is written by every build (the queue and quiet-daemon wait protect it); a build/
         // folder or ci copy changed in the last 2 h may still hold an APK about to be installed
         .filter(|p| p.starts_with(&caches) || !recent(p, now))
         .collect()
+}
+
+/// A Gradle version's cache or wrapper dist may go: no wrapper on disk and no running Gradle
+/// uses it, and it was not used for 14+ days.
+fn version_may_go(n: &str, used: &[String], recently_used: impl Fn() -> bool) -> bool {
+    is_version(n) && !used.iter().any(|u| u == n) && !recently_used()
+}
+
+fn sorted_dirs(d: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(d)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Gradle build-cache entries older than 7 days (deleted one by one after the quiet wait).
+pub fn old_cache_entries(home: &Path) -> Vec<PathBuf> {
+    find(&[
+        &home.join(".gradle/caches/build-cache-1").to_string_lossy(),
+        "-type",
+        "f",
+        "-mtime",
+        &format!("+{CACHE_ENTRY_DAYS}"),
+    ])
 }
 
 /// The fixed allowlist, checked again on every path: never `~/.gradle`, `modules-2` or a repo.
@@ -195,9 +264,14 @@ pub fn safe(p: &Path, home: &Path) -> Result<(), String> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let in_roots = crate::diskcare::roots(home)
+        .iter()
+        .any(|r| p.starts_with(r) && p.components().count() > r.components().count() + 1);
     let ok = (p.parent() == Some(&caches)
         && (name == "build-cache-1" || name.starts_with("transforms-") || is_version(&name)))
-        || (p.starts_with(home.join("Documents/ForgeByte/games")) && name == "build")
+        || (p.parent() == Some(&home.join(".gradle/wrapper/dists")) && name.starts_with("gradle-"))
+        || p.parent() == Some(&home.join("Library/Developer/Xcode/DerivedData"))
+        || (in_roots && (name == "build" || name == ".gradle"))
         || (p.starts_with(&tmp) && name.starts_with("ci-") && p.is_dir());
     if ok {
         Ok(())
@@ -206,74 +280,44 @@ pub fn safe(p: &Path, home: &Path) -> Result<(), String> {
     }
 }
 
-/// Clean worktrees not used for 7+ days, for the menu (the owner deletes them by hand).
-pub fn idle_worktrees(home: &Path) -> Vec<String> {
-    let roots = [
-        home.join("Documents/code"),
-        home.join("Documents/code/work-sdk"),
-        home.join("Documents/ForgeByte"),
-        home.join("Documents/ForgeByte/games"),
-        home.join(".cache/myapp-release"),
-    ];
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let mut out = Vec::new();
-    for r in roots {
-        let Ok(rd) = std::fs::read_dir(&r) else {
-            continue;
-        };
-        let mut dirs: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.join(".git").is_file())
-            .collect();
-        dirs.sort();
-        for d in dirs {
-            let git = |a: &[&str]| {
-                Command::new("git")
-                    .arg("--no-optional-locks")
-                    .arg("-C")
-                    .arg(&d)
-                    .args(a)
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            };
-            let Some(st) = git(&["status", "--porcelain"]) else {
-                continue;
-            };
-            let last: u64 = git(&["log", "-g", "-1", "--format=%ct"])
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(now);
-            let days = now.saturating_sub(last) / 86400;
-            if st.is_empty() && days >= IDLE_DAYS {
-                let shown = d
-                    .strip_prefix(home)
-                    .map_or(d.display().to_string(), |r| format!("~/{}", r.display()));
-                out.push(format!("Idle worktree ({days} d, clean): {shown}"));
-            }
+/// Worktrees that pass every check (to remove) and the kept ones with their reason.
+pub fn worktree_plan(home: &Path) -> (Vec<PathBuf>, Vec<String>) {
+    let used = crate::diskcare::InUse::now();
+    let mut go = Vec::new();
+    let mut kept = Vec::new();
+    for w in crate::diskcare::worktrees(home) {
+        match crate::diskcare::worktree_kept(&w, &used) {
+            None => go.push(w),
+            Some(why) => kept.push(format!(
+                "kept: {} ({why})",
+                w.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            )),
         }
     }
-    out
+    (go, kept)
 }
 
 static IDLE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-/// The menu's idle worktree lines, from the last look.
+/// The menu's disk lines ("Disk: freed X today", "kept: <why>"), from the last look.
 pub fn idle_lines() -> Vec<String> {
     IDLE.lock().map(|v| v.clone()).unwrap_or_default()
 }
 
-/// Looks for idle worktrees now and every 6 hours (it runs git in each, so not every tick).
+/// Looks at the worktrees now and every 30 minutes (it runs git in each, so not every tick).
 pub fn list_idle_worktrees() {
     loop {
-        let found = idle_worktrees(&home());
+        let mut found = vec![format!(
+            "Disk: freed {:.1} GB today",
+            crate::diskcare::freed_today() as f64 / 1024.0
+        )];
+        found.extend(worktree_plan(&home()).1);
         if let Ok(mut v) = IDLE.lock() {
             *v = found;
         }
-        std::thread::sleep(Duration::from_secs(EVERY_S));
+        std::thread::sleep(Duration::from_secs(30 * 60));
     }
 }
 
@@ -291,7 +335,7 @@ pub fn start() {
         .map(|exe| Command::new(exe).arg("autoclean").process_group(0).spawn())
     {
         Ok(Ok(mut child)) => {
-            crate::guard::log("auto clean started: disk under 20 GB free");
+            crate::guard::log("auto clean started (disk under 25 GB free, or the weekly run)");
             std::thread::spawn(move || child.wait()); // reap it when it ends
         }
         _ => crate::guard::log("auto clean could not start"),
@@ -310,7 +354,7 @@ pub fn due(disk_free_gb: f64, now_s: u64, last_s: Option<u64>) -> bool {
     } else {
         EVERY_S
     };
-    disk_free_gb < DISK_GB && since.is_none_or(|s| s >= gap)
+    since.is_none_or(|s| s >= WEEK_S) || (disk_free_gb < DISK_GB && since.is_none_or(|s| s >= gap))
 }
 
 pub fn last_run() -> Option<u64> {
@@ -321,16 +365,36 @@ pub fn last_run() -> Option<u64> {
 pub fn run(args: &[String]) -> i32 {
     let home = home();
     let list = targets(&home, SystemTime::now());
+    let entries = old_cache_entries(&home);
+    let (worktrees, kept) = worktree_plan(&home);
     if args.iter().any(|a| a == "--dry-run") {
         let mut total = 0;
-        for p in &list {
+        for (name, _, _) in crate::diskcare::tool_cleans(&home) {
+            println!("   ? MB  {name}");
+        }
+        let entry_mb: u64 = entries
+            .iter()
+            .filter_map(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len() / 1_048_576)
+            .sum();
+        total += entry_mb;
+        println!(
+            "{entry_mb:>6} MB  {} Gradle build-cache entries older than {CACHE_ENTRY_DAYS} days",
+            entries.len()
+        );
+        for p in list.iter().chain(&worktrees) {
             let mb = crate::clean::size_mb(p);
             total += mb;
-            println!("{mb:>6} MB  {}", p.display());
+            let what = if worktrees.contains(p) {
+                "  (worktree: git worktree remove, branch kept)"
+            } else {
+                ""
+            };
+            println!("{mb:>6} MB  {}{what}", p.display());
         }
         println!("{total:>6} MB  in all (dry run: nothing deleted)");
-        for w in idle_worktrees(&home) {
-            println!("{w}  (listed only, never deleted)");
+        for k in kept {
+            println!("{k}");
         }
         return 0;
     }
@@ -338,17 +402,50 @@ pub fn run(args: &[String]) -> i32 {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let _ = std::fs::write(stamp(), now.to_string());
-    if list.is_empty() {
-        crate::guard::log("auto clean: nothing on the list to delete");
-        return 0;
+    crate::diskcare::run_tool_cleans(&home);
+    let mut code = 0;
+    if !list.is_empty() {
+        crate::guard::log(&format!("auto clean: deleting {} paths", list.len()));
+        let paths: Vec<String> = list.iter().map(|p| p.display().to_string()).collect();
+        // a hung build may hold the queue for hours: wait for a turn only so long
+        code = crate::clean::run_waiting(&paths, Some(crate::clean::AUTO_QUEUE_WAIT));
+    } else {
+        crate::clean::wait_quiet();
     }
+    // build-cache entries older than a week: no build has used them since
+    let mut freed = 0;
+    for p in &entries {
+        let len = std::fs::metadata(p).map_or(0, |m| m.len());
+        if std::fs::remove_file(p).is_ok() {
+            freed += len;
+        }
+    }
+    let mb = freed / 1_048_576;
+    crate::diskcare::record_freed(mb, "Gradle build-cache entries");
     crate::guard::log(&format!(
-        "auto clean: disk low, deleting {} paths",
-        list.len()
+        "auto clean: {} build-cache entries older than {CACHE_ENTRY_DAYS} days · freed {mb} MB",
+        entries.len()
     ));
-    let paths: Vec<String> = list.iter().map(|p| p.display().to_string()).collect();
-    // a hung build may hold the queue for hours: wait for a turn only so long
-    crate::clean::run_waiting(&paths, Some(crate::clean::AUTO_QUEUE_WAIT))
+    // worktrees: every check again right before, then git worktree remove (branch kept)
+    let used = crate::diskcare::InUse::now();
+    for w in worktrees {
+        if let Some(why) = crate::diskcare::worktree_kept(&w, &used) {
+            crate::guard::log(&format!("auto clean: kept {} ({why})", w.display()));
+            continue;
+        }
+        let mb = crate::clean::size_mb(&w);
+        match crate::diskcare::remove_worktree(&w) {
+            Ok(()) => {
+                crate::diskcare::record_freed(mb, &w.display().to_string());
+                crate::guard::log(&format!(
+                    "auto clean: removed worktree {} (branch kept) · freed {mb} MB",
+                    w.display()
+                ));
+            }
+            Err(e) => crate::guard::log(&format!("auto clean: kept {} (git: {e})", w.display())),
+        }
+    }
+    code
 }
 
 #[cfg(test)]
@@ -357,8 +454,16 @@ mod tests {
 
     #[test]
     fn it_runs_on_low_disk_every_6_hours_or_every_30_minutes_under_8_gb() {
-        assert!(due(19.0, 100_000, None));
-        assert!(!due(20.0, 100_000, None), "20 GB free: not low");
+        assert!(due(24.0, 100_000, None));
+        assert!(
+            !due(25.0, 100_000, Some(100_000 - 3600)),
+            "25 GB free: not low"
+        );
+        assert!(
+            due(80.0, WEEK_S + 1, Some(1)),
+            "a week since the last run: it runs anyway"
+        );
+        assert!(!due(80.0, WEEK_S, Some(1)));
         assert!(
             !due(12.0, 100_000, Some(100_000 - EVERY_S + 1)),
             "ran under 6 h ago"
@@ -387,6 +492,10 @@ mod tests {
             "/Users/n/.gradle/caches/transforms-3",
             "/Users/n/.gradle/caches/8.10",
             "/Users/n/Documents/ForgeByte/games/game1/androidApp/build",
+            "/Users/n/Documents/code/work-app-wt-1/app/build",
+            "/Users/n/Documents/code/work-app-wt-1/.gradle",
+            "/Users/n/.gradle/wrapper/dists/gradle-8.9-bin",
+            "/Users/n/Library/Developer/Xcode/DerivedData/App-abc",
         ] {
             assert!(safe(Path::new(ok), h).is_ok(), "{ok}");
         }
@@ -398,13 +507,35 @@ mod tests {
             "/Users/n/.gradle/caches/8.10/x",
             "/Users/n/Documents/ForgeByte/games/game1",
             "/Users/n/Documents/ForgeByte/games/game1/src",
-            "/Users/n/Documents/code/work-app/app/build",
+            "/Users/n/Documents/code/build",
+            "/Users/n/Documents/code/work-app-wt-1",
+            "/Users/n/Documents/code/work-app-wt-1/app/src",
+            "/Users/n/.gradle/wrapper/dists",
+            "/Users/n/Library/Developer/Xcode",
             "/Users/n/Documents/Proj/build",
         ] {
             assert!(safe(Path::new(no), h).is_err(), "{no}");
         }
         // a ci copy must be a folder that exists under TMPDIR (logs stay)
         assert!(safe(&tmp.join("tmp.X/ci-game1-1234567.log"), h).is_err());
+    }
+
+    #[test]
+    fn a_gradle_cache_in_use_or_used_lately_is_kept() {
+        let used = vec!["8.12.1".to_string()];
+        assert!(
+            !version_may_go("8.12.1", &used, || false),
+            "a wrapper or running Gradle uses it"
+        );
+        assert!(
+            !version_may_go("8.9", &used, || true),
+            "used in the last 14 days"
+        );
+        assert!(version_may_go("8.9", &used, || false));
+        assert!(
+            !version_may_go("modules-2", &used, || false),
+            "not a version folder"
+        );
     }
 
     #[test]

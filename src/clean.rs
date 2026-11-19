@@ -108,8 +108,37 @@ pub fn run_waiting(args: &[String], max_wait: Option<Duration>) -> i32 {
         }
         None => println!("mac-guard is not running: waiting only for running builds"),
     }
+    wait_quiet();
+    let mut freed = 0;
+    let mut code = 0;
+    for p in &paths {
+        let mb = size_mb(p);
+        let r = if p.is_dir() {
+            std::fs::remove_dir_all(p)
+        } else {
+            std::fs::remove_file(p)
+        };
+        match r {
+            Ok(()) => {
+                freed += mb;
+                crate::diskcare::record_freed(mb, &p.display().to_string());
+                println!("deleted {} ({mb} MB)", p.display());
+            }
+            Err(e) => {
+                eprintln!("could not delete {}: {e}", p.display());
+                code = 1;
+            }
+        }
+    }
+    guard::log(&format!("clean freed {freed} MB: {paths:?}"));
+    println!("freed {freed} MB");
+    drop(slot);
+    code
+}
+
+/// Light builds do not use the queue: waits until no Gradle daemon works (two quiet checks).
+pub fn wait_quiet() {
     let mut told = false;
-    // light builds do not use the queue: wait until no Gradle daemon works (two quiet checks)
     let mut quiet = 0;
     while quiet < 2 {
         let busy = guard::processes()
@@ -127,30 +156,6 @@ pub fn run_waiting(args: &[String], max_wait: Option<Duration>) -> i32 {
         }
         std::thread::sleep(Duration::from_secs(3));
     }
-    let mut freed = 0;
-    let mut code = 0;
-    for p in &paths {
-        let mb = size_mb(p);
-        let r = if p.is_dir() {
-            std::fs::remove_dir_all(p)
-        } else {
-            std::fs::remove_file(p)
-        };
-        match r {
-            Ok(()) => {
-                freed += mb;
-                println!("deleted {} ({mb} MB)", p.display());
-            }
-            Err(e) => {
-                eprintln!("could not delete {}: {e}", p.display());
-                code = 1;
-            }
-        }
-    }
-    guard::log(&format!("clean freed {freed} MB: {paths:?}"));
-    println!("freed {freed} MB");
-    drop(slot);
-    code
 }
 
 #[cfg(test)]

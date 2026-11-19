@@ -5,6 +5,7 @@
 
 mod autoclean;
 mod clean;
+mod diskcare;
 mod guard;
 mod memlog;
 mod net;
@@ -306,6 +307,8 @@ struct App {
     wake: MenuItem,
     /// Starts the next waiting build now, whatever the gates say.
     run_next: MenuItem,
+    /// Shows what auto clean would remove now (a dry run, opened in TextEdit).
+    dry_run: MenuItem,
     net: MenuItem,
     pause: MenuItem,
     resume: MenuItem,
@@ -318,7 +321,11 @@ impl App {
         if self.shown.as_ref() == Some(&snap) {
             return;
         }
-        let old_lines = self.shown.as_ref().map(|s| s.lines.clone()).unwrap_or_default();
+        let old_lines = self
+            .shown
+            .as_ref()
+            .map(|s| s.lines.clone())
+            .unwrap_or_default();
         self.update_rows(&old_lines, &snap.lines);
         if let Some(t) = &self.tray {
             let old = self.shown.as_ref();
@@ -341,6 +348,28 @@ impl App {
         } else if e.id == *self.net.id() {
             // seconds to a minute of waiting: keep it off the menu and guard threads
             std::thread::spawn(net::fix);
+            return;
+        } else if e.id == *self.dry_run.id() {
+            std::thread::spawn(|| {
+                let out = guard::slot_dir().join("autoclean-dry-run.txt");
+                let ok = std::env::current_exe().is_ok_and(|exe| {
+                    std::fs::File::create(&out).is_ok_and(|f| {
+                        std::process::Command::new(exe)
+                            .args(["autoclean", "--dry-run"])
+                            .stdout(f)
+                            .status()
+                            .is_ok_and(|s| s.success())
+                    })
+                });
+                if ok {
+                    let _ = std::process::Command::new("open")
+                        .arg("-e")
+                        .arg(&out)
+                        .status();
+                } else {
+                    guard::notify("auto clean dry run failed");
+                }
+            });
             return;
         } else if e.id == *self.run_next.id() {
             // the queue answers on its socket: off the menu thread
@@ -388,12 +417,23 @@ impl App {
     /// The menu with `lines` as its status rows, made once when the tray starts.
     fn menu(&mut self, lines: &[String]) -> Menu {
         let menu = Menu::new();
-        self.rows = lines.iter().map(|l| MenuItem::new(l, false, None)).collect();
+        self.rows = lines
+            .iter()
+            .map(|l| MenuItem::new(l, false, None))
+            .collect();
         for r in &self.rows {
             let _ = menu.append(r);
         }
         let _ = menu.append(&PredefinedMenuItem::separator());
-        for i in [&self.run_next, &self.wake, &self.net, &self.pause, &self.resume, &self.log] {
+        for i in [
+            &self.run_next,
+            &self.dry_run,
+            &self.wake,
+            &self.net,
+            &self.pause,
+            &self.resume,
+            &self.log,
+        ] {
             let _ = menu.append(i);
         }
         let _ = menu.append(&PredefinedMenuItem::separator());
@@ -534,6 +574,7 @@ fn main() {
         net: MenuItem::new("Fix network (reconnect VPN)", true, None),
         pause: MenuItem::new("Pause busy builds for 45 s", true, None),
         run_next: MenuItem::new("Start the next waiting build now", true, None),
+        dry_run: MenuItem::new("What will auto clean remove?", true, None),
         resume: MenuItem::new("Resume everything paused", true, None),
         log: MenuItem::new("Open log", true, None),
         quit: MenuItem::new("Quit mac-guard (resumes builds)", true, None),
@@ -550,7 +591,10 @@ mod tests {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         // same number of rows: only texts change (the menu is never replaced)
         assert_eq!(
-            row_ops(&s(&["Memory 40%", "Gradle a 1 GB"]), &s(&["Memory 38%", "Gradle a 1 GB"])),
+            row_ops(
+                &s(&["Memory 40%", "Gradle a 1 GB"]),
+                &s(&["Memory 38%", "Gradle a 1 GB"])
+            ),
             [RowOp::Set(0, "Memory 38%".into())]
         );
         assert!(row_ops(&s(&["a", "b"]), &s(&["a", "b"])).is_empty());

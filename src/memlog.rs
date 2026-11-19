@@ -23,7 +23,11 @@ pub fn path() -> PathBuf {
 /// Whether to write now, given the last write (time, level).
 pub fn due(level: Level, last: Option<(f64, Level)>, now: f64) -> bool {
     let Some((at, was)) = last else { return true };
-    let every = if level == Level::Ok { EVERY_OK_S } else { EVERY_LOW_S };
+    let every = if level == Level::Ok {
+        EVERY_OK_S
+    } else {
+        EVERY_LOW_S
+    };
     level > was || now - at >= every
 }
 
@@ -79,7 +83,9 @@ pub fn top(procs: &[Proc], mb: impl Fn(&Proc) -> f64) -> Vec<(String, f64, usize
 }
 
 fn wired_gb() -> f64 {
-    let Ok(out) = Command::new("vm_stat").output() else { return 0.0 };
+    let Ok(out) = Command::new("vm_stat").output() else {
+        return 0.0;
+    };
     let text = String::from_utf8_lossy(&out.stdout);
     let page: f64 = text
         .split("page size of ")
@@ -88,7 +94,14 @@ fn wired_gb() -> f64 {
         .unwrap_or(16384.0);
     text.lines()
         .find(|l| l.starts_with("Pages wired down"))
-        .and_then(|l| l.split(':').nth(1)?.trim().trim_end_matches('.').parse::<f64>().ok())
+        .and_then(|l| {
+            l.split(':')
+                .nth(1)?
+                .trim()
+                .trim_end_matches('.')
+                .parse::<f64>()
+                .ok()
+        })
         .map_or(0.0, |n| n * page / 1e9)
 }
 
@@ -118,7 +131,11 @@ pub fn write(r: &Reading, procs: &[Proc]) {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&p)
+    {
         let _ = writeln!(f, "{}", line(r, procs, &stamp));
     }
 }
@@ -128,15 +145,30 @@ mod tests {
     use super::*;
 
     fn proc(pid: i32, rss_mb: f64, command: &str) -> Proc {
-        Proc { pid, ppid: 1, cpu: 0.0, rss_mb, stopped: false, command: command.into() }
+        Proc {
+            pid,
+            ppid: 1,
+            cpu: 0.0,
+            rss_mb,
+            stopped: false,
+            command: command.into(),
+        }
     }
 
     #[test]
     fn groups_apps_sessions_and_builds() {
         let procs = [
             proc(1, 100.0, "/Applications/Cursor.app/Contents/MacOS/Cursor"),
-            proc(2, 300.0, "/Applications/Cursor.app/Contents/Frameworks/Cursor Helper.app/Contents/MacOS/Cursor Helper"),
-            proc(3, 1024.0, "/x/java -cp gradle.jar org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.14"),
+            proc(
+                2,
+                300.0,
+                "/Applications/Cursor.app/Contents/Frameworks/Cursor Helper.app/Contents/MacOS/Cursor Helper",
+            ),
+            proc(
+                3,
+                1024.0,
+                "/x/java -cp gradle.jar org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.14",
+            ),
             proc(4, 512.0, "claude --resume"),
             proc(5, 512.0, "/Users/me/.local/bin/claude"),
             proc(6, 3072.0, "/opt/homebrew/llama-server --model m"),

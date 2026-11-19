@@ -254,7 +254,12 @@ pub fn swap_files_mb() -> Option<(f64, f64)> {
             0,
         )
     };
-    (rc == 0).then(|| (v.xsu_avail as f64 / 1_048_576.0, v.xsu_used as f64 / 1_048_576.0))
+    (rc == 0).then(|| {
+        (
+            v.xsu_avail as f64 / 1_048_576.0,
+            v.xsu_used as f64 / 1_048_576.0,
+        )
+    })
 }
 
 fn disk_free_gb() -> f64 {
@@ -590,9 +595,26 @@ mod tests {
     fn a_busy_build_outside_the_queue_is_named_when_another_build_runs() {
         let mut ide = daemon(20, 300.0);
         ide.rss_mb = 2150.0;
-        let folder = |pid: i32| if pid == 20 { "work-app-wt-1234".to_string() } else { none(pid) };
-        let warn = Reading { free_pct: 18, swap_free_mb: 5000.0, disk_free_gb: 100.0 };
-        let acts = decide(warn, &[daemon(10, 300.0), ide.clone()], &[10], &folder, &mut State::default(), 1000.0);
+        let folder = |pid: i32| {
+            if pid == 20 {
+                "work-app-wt-1234".to_string()
+            } else {
+                none(pid)
+            }
+        };
+        let warn = Reading {
+            free_pct: 18,
+            swap_free_mb: 5000.0,
+            disk_free_gb: 100.0,
+        };
+        let acts = decide(
+            warn,
+            &[daemon(10, 300.0), ide.clone()],
+            &[10],
+            &folder,
+            &mut State::default(),
+            1000.0,
+        );
         assert_eq!(
             acts,
             [Act::Notify(
@@ -601,10 +623,40 @@ mod tests {
             )]
         );
         // not when memory is fine, nor alone, nor next to an idle build
-        assert!(decide(OK, &[daemon(10, 300.0), ide.clone()], &[10], &folder, &mut State::default(), 1000.0).is_empty());
-        assert!(decide(warn, &[ide.clone()], &[], &folder, &mut State::default(), 1000.0).is_empty());
+        assert!(
+            decide(
+                OK,
+                &[daemon(10, 300.0), ide.clone()],
+                &[10],
+                &folder,
+                &mut State::default(),
+                1000.0
+            )
+            .is_empty()
+        );
+        assert!(
+            decide(
+                warn,
+                &[ide.clone()],
+                &[],
+                &folder,
+                &mut State::default(),
+                1000.0
+            )
+            .is_empty()
+        );
         let idle = daemon(10, 1.0);
-        assert!(decide(warn, &[idle, ide], &[], &folder, &mut State::default(), 1000.0).is_empty());
+        assert!(
+            decide(
+                warn,
+                &[idle, ide],
+                &[],
+                &folder,
+                &mut State::default(),
+                1000.0
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -732,13 +784,25 @@ mod tests {
         };
         let procs = [
             p(10, 1, "/Applications/Term.app/Contents/MacOS/Term"), // hung, not stopped
-            p(11, 1, "/Applications/Term.app/Contents/Resources/bin/term-helper"),
+            p(
+                11,
+                1,
+                "/Applications/Term.app/Contents/Resources/bin/term-helper",
+            ),
             p(12, 10, "-zsh"),
             p(13, 12, "claude"),
-            p(20, 1, "/Applications/Build.app/Contents/MacOS/java GradleDaemon"),
+            p(
+                20,
+                1,
+                "/Applications/Build.app/Contents/MacOS/java GradleDaemon",
+            ),
             p(21, 20, "GradleWorkerMain"),
             p(30, 1, "/usr/bin/python3 tool.py"),
-            p(40, 1, "/System/Library/CoreServices/WindowServer.app/Contents/MacOS/WindowServer"),
+            p(
+                40,
+                1,
+                "/System/Library/CoreServices/WindowServer.app/Contents/MacOS/WindowServer",
+            ),
         ];
         let mut paused = HashMap::new();
         paused.insert(20, 0.0);
