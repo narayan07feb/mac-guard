@@ -369,8 +369,8 @@ pub fn run(args: &[String]) -> i32 {
     let (worktrees, kept) = worktree_plan(&home);
     if args.iter().any(|a| a == "--dry-run") {
         let mut total = 0;
-        for (name, _, _) in crate::diskcare::tool_cleans(&home) {
-            println!("   ? MB  {name}");
+        for c in crate::diskcare::tool_cleans(&home) {
+            println!("   ? MB  {}", c.name);
         }
         let entry_mb: u64 = entries
             .iter()

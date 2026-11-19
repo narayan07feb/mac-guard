@@ -266,68 +266,96 @@ pub fn remove_worktree(wt: &Path) -> Result<(), String> {
     }
 }
 
-/// Free disk now (MB).
-pub fn free_mb() -> u64 {
-    Command::new("df")
-        .args(["-k", "/System/Volumes/Data"])
-        .output()
-        .ok()
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .nth(1)?
-                .split_whitespace()
-                .nth(3)?
-                .parse::<u64>()
-                .ok()
-        })
-        .map_or(0, |k| k / 1024)
+/// A tool cache clean: its name, program, arguments, and the cache folder it shrinks (its size
+/// before and after is what it freed: free disk moves with swap and builds too).
+pub struct ToolClean {
+    pub name: &'static str,
+    prog: PathBuf,
+    args: Vec<&'static str>,
+    cache: PathBuf,
 }
 
-/// The tool cache commands that exist on this Mac (name, program, args).
-pub fn tool_cleans(home: &Path) -> Vec<(&'static str, PathBuf, Vec<&'static str>)> {
+/// The tool cache commands that exist on this Mac.
+pub fn tool_cleans(home: &Path) -> Vec<ToolClean> {
     let first = |c: &[PathBuf]| c.iter().find(|p| p.exists()).cloned();
     let brew = PathBuf::from("/opt/homebrew/bin");
     let mut out = Vec::new();
-    if let Some(p) = first(&[
+    let mut add = |name, prog: Option<PathBuf>, args: Vec<&'static str>, cache: PathBuf| {
+        if let Some(prog) = prog {
+            out.push(ToolClean {
+                name,
+                prog,
+                args,
+                cache,
+            });
+        }
+    };
+    let uv = [
         home.join(".local/bin/uv"),
         brew.join("uv"),
         home.join(".cargo/bin/uv"),
-    ]) {
-        out.push(("uv cache prune", p, vec!["cache", "prune"]));
-    }
-    if let Some(p) = first(&[brew.join("brew")]) {
-        out.push(("brew cleanup", p, vec!["cleanup"]));
-    }
-    if let Some(p) = first(&[brew.join("npm"), PathBuf::from("/usr/local/bin/npm")]) {
-        out.push(("npm cache verify", p, vec!["cache", "verify"]));
-    }
-    if let Some(p) = first(&[PathBuf::from("/usr/bin/xcrun")]) {
-        out.push((
-            "xcrun simctl delete unavailable",
-            p,
-            vec!["simctl", "delete", "unavailable"],
-        ));
-    }
+    ];
+    add(
+        "uv cache prune",
+        first(&uv),
+        vec!["cache", "prune"],
+        home.join(".cache/uv"),
+    );
+    add(
+        "brew cleanup",
+        first(&[brew.join("brew")]),
+        vec!["cleanup"],
+        home.join("Library/Caches/Homebrew"),
+    );
+    let npm = [brew.join("npm"), PathBuf::from("/usr/local/bin/npm")];
+    add(
+        "npm cache verify",
+        first(&npm),
+        vec!["cache", "verify"],
+        home.join(".npm/_cacache"),
+    );
+    add(
+        "xcrun simctl delete unavailable",
+        first(&[PathBuf::from("/usr/bin/xcrun")]),
+        vec!["simctl", "delete", "unavailable"],
+        home.join("Library/Developer/CoreSimulator/Devices"),
+    );
     out
 }
 
-/// Runs each tool clean, logs it with the space it freed (free disk before and after).
+/// Whether a tool clean must wait: `uv cache prune` needs the cache to itself, and a running uv
+/// (another tool) holds it (19 Nov: it waited 3 minutes, then failed).
+fn in_use(t: &ToolClean) -> bool {
+    t.name.starts_with("uv ")
+        && crate::guard::processes().iter().any(|p| {
+            p.command
+                .split_whitespace()
+                .next()
+                .is_some_and(|c| c.ends_with("/uv"))
+        })
+}
+
+/// Runs each tool clean and logs it with the space it freed (its cache folder before and after).
 pub fn run_tool_cleans(home: &Path) {
-    for (name, prog, args) in tool_cleans(home) {
-        let before = free_mb();
-        let ok = Command::new(&prog)
-            .args(&args)
+    for t in tool_cleans(home) {
+        if in_use(&t) {
+            crate::guard::log(&format!("auto clean: {}: kept (the tool runs now)", t.name));
+            continue;
+        }
+        let before = crate::clean::size_mb(&t.cache);
+        let ok = Command::new(&t.prog)
+            .args(&t.args)
             .env("PATH", "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
             .is_ok_and(|s| s.success());
-        let freed = free_mb().saturating_sub(before);
-        record_freed(freed, name);
+        let freed = before.saturating_sub(crate::clean::size_mb(&t.cache));
+        record_freed(freed, t.name);
         crate::guard::log(&format!(
-            "auto clean: {name}: {} · freed {freed} MB",
+            "auto clean: {}: {} · freed {freed} MB",
+            t.name,
             if ok { "done" } else { "failed" }
         ));
     }
