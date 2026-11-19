@@ -264,9 +264,36 @@ fn gauge(level: Level, used: u8, paused: bool) -> Icon {
     Icon::from_rgba(rgba, N, N).expect("icon size")
 }
 
+/// One change to the menu's status rows.
+#[derive(Debug, PartialEq)]
+enum RowOp {
+    Set(usize, String),
+    Insert(usize, String),
+    Remove(usize),
+}
+
+/// The changes that turn the status rows `old` into `new`: rows whose text changed get the new
+/// text; only a change in the number of rows adds or removes rows (at the end).
+fn row_ops(old: &[String], new: &[String]) -> Vec<RowOp> {
+    let mut ops: Vec<RowOp> = old
+        .iter()
+        .zip(new)
+        .enumerate()
+        .filter(|(_, (o, n))| o != n)
+        .map(|(i, (_, n))| RowOp::Set(i, n.clone()))
+        .collect();
+    ops.extend((old.len()..new.len()).map(|i| RowOp::Insert(i, new[i].clone())));
+    ops.extend((new.len()..old.len()).rev().map(RowOp::Remove));
+    ops
+}
+
 struct App {
     tray: Option<TrayIcon>,
     shown: Option<Snapshot>,
+    /// The menu, made once: macOS closes an open menu when it is replaced (19 Nov: it hid after
+    /// a second), so its status rows change in place.
+    menu: Option<Menu>,
+    rows: Vec<MenuItem>,
     cmds: Sender<Cmd>,
     wake: MenuItem,
     net: MenuItem,
@@ -281,7 +308,8 @@ impl App {
         if self.shown.as_ref() == Some(&snap) {
             return;
         }
-        let menu = self.menu(&snap);
+        let old_lines = self.shown.as_ref().map(|s| s.lines.clone()).unwrap_or_default();
+        self.update_rows(&old_lines, &snap.lines);
         if let Some(t) = &self.tray {
             let old = self.shown.as_ref();
             if old.is_none_or(|s| {
@@ -292,7 +320,6 @@ impl App {
             if old.is_none_or(|s| s.title != snap.title) {
                 t.set_title(Some(&snap.title));
             }
-            t.set_menu(Some(Box::new(menu)));
             let _ = t.set_tooltip(Some(snap.lines[0].clone()));
         }
         self.shown = Some(snap);
@@ -322,10 +349,31 @@ impl App {
         let _ = self.cmds.send(cmd);
     }
 
-    fn menu(&self, snap: &Snapshot) -> Menu {
+    /// Changes the status rows in place (never a new menu).
+    fn update_rows(&mut self, old: &[String], new: &[String]) {
+        let Some(menu) = &self.menu else { return };
+        for op in row_ops(old, new) {
+            match op {
+                RowOp::Set(i, text) => self.rows[i].set_text(text),
+                RowOp::Insert(i, text) => {
+                    let item = MenuItem::new(text, false, None);
+                    let _ = menu.insert(&item, i);
+                    self.rows.insert(i, item);
+                }
+                RowOp::Remove(i) => {
+                    let _ = menu.remove(&self.rows[i]);
+                    self.rows.remove(i);
+                }
+            }
+        }
+    }
+
+    /// The menu with `lines` as its status rows, made once when the tray starts.
+    fn menu(&mut self, lines: &[String]) -> Menu {
         let menu = Menu::new();
-        for l in &snap.lines {
-            let _ = menu.append(&MenuItem::new(l, false, None));
+        self.rows = lines.iter().map(|l| MenuItem::new(l, false, None)).collect();
+        for r in &self.rows {
+            let _ = menu.append(r);
         }
         let _ = menu.append(&PredefinedMenuItem::separator());
         for i in [&self.wake, &self.net, &self.pause, &self.resume, &self.log] {
@@ -348,13 +396,15 @@ impl ApplicationHandler<Ev> for App {
                 title: String::new(),
                 lines: vec!["Reading the Mac…".into()],
             };
-            let menu = self.menu(&snap);
+            let menu = self.menu(&snap.lines);
             self.tray = TrayIconBuilder::new()
-                .with_menu(Box::new(menu))
+                .with_menu(Box::new(menu.clone()))
                 .with_icon(gauge(Level::Ok, 0, false))
                 .with_tooltip("mac-guard")
                 .build()
                 .ok();
+            self.menu = Some(menu);
+            self.shown = Some(snap);
         }
     }
 
@@ -443,6 +493,8 @@ fn main() {
     let mut app = App {
         tray: None,
         shown: None,
+        menu: None,
+        rows: Vec::new(),
         cmds: tx,
         wake: MenuItem::new("Wake frozen apps now", true, None),
         net: MenuItem::new("Fix network (reconnect VPN)", true, None),
@@ -457,6 +509,27 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_snapshot_changes_rows_in_place_and_adds_or_removes_only_the_extra_ones() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // same number of rows: only texts change (the menu is never replaced)
+        assert_eq!(
+            row_ops(&s(&["Memory 40%", "Gradle a 1 GB"]), &s(&["Memory 38%", "Gradle a 1 GB"])),
+            [RowOp::Set(0, "Memory 38%".into())]
+        );
+        assert!(row_ops(&s(&["a", "b"]), &s(&["a", "b"])).is_empty());
+        // one row more: the changed text, then only the new row
+        assert_eq!(
+            row_ops(&s(&["a", "b"]), &s(&["a", "c", "d"])),
+            [RowOp::Set(1, "c".into()), RowOp::Insert(2, "d".into())]
+        );
+        // two rows fewer: removed from the end, last first
+        assert_eq!(
+            row_ops(&s(&["a", "b", "c", "d"]), &s(&["a", "b"])),
+            [RowOp::Remove(3), RowOp::Remove(2)]
+        );
+    }
 
     #[test]
     fn title_shows_memory_swap_and_waiting_builds() {
