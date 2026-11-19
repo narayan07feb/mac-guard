@@ -18,15 +18,16 @@
 //! the next build starts while the Mac has room (30 % memory free, 0.7 GB swap room, 20 GB disk
 //! free), or after waiting 20 minutes. Beside running builds, one more starts only when the memory
 //! free for builds, less what the running ones may still grow to their estimate, holds its estimate
-//! and a 4 GB margin. A later build that fits may pass the first one only when it does not push
+//! and a 4 GB margin, and the disk has 20 GB free (the 30 % gate gives way to the budget then). A later build that fits may pass the first one only when it does not push
 //! the first one's predicted start back (backfill). The plan predicts each start: "starts ~HH:MM
 //! (after X ends, frees ~N GB)".
 //!
 //! Pausing (owner, 19 Nov: "all if mac guard feel it can hang the system"): when memory is critical
-//! and not getting better, the running build of the lowest class, newest first (a build outside the
-//! queue counts as low), is paused: SIGSTOP to its process tree, and to the Kotlin daemon when it is
-//! the only build. One every 30 s while the risk lasts; once memory is normal, the oldest paused is
-//! resumed first, one every 30 s. No new build starts while one is paused. A build paused 20
+//! and not getting better (two readings), the running build of the lowest class, newest first (a
+//! build outside the queue or a hung one counts as low), is paused: SIGSTOP to its process tree,
+//! and to the Kotlin daemon when it is the only build (an IDE sharing it waits too). One every 30 s
+//! while the risk lasts; once memory is normal, the oldest paused (paused at least 30 s) is resumed
+//! first, one every 30 s. No new build starts while one is paused. A build paused 20
 //! minutes is resumed anyway and new builds wait for room instead. Builds are never killed; a
 //! guard that stopped resumes what it left paused (`queue-paused`).
 //!
@@ -126,6 +127,8 @@ pub struct Budget {
     pub avail_mb: f64,
     /// The coarse gate (memory %, swap, disk): Err says what is short.
     pub room: Result<(), String>,
+    /// Disk has 20 GB free (beside running builds only memory and disk count).
+    pub disk_ok: bool,
 }
 
 impl Budget {
@@ -133,6 +136,7 @@ impl Budget {
         Budget {
             avail_mb: f64::MAX,
             room: Ok(()),
+            disk_ok: true,
         }
     }
 }
@@ -217,6 +221,7 @@ pub fn budget_of(r: &crate::guard::Reading) -> Budget {
     Budget {
         avail_mb: f64::from(r.free_pct) / 100.0 * total_mb(),
         room: room_in(r),
+        disk_ok: r.disk_free_gb >= GATE_DISK_GB,
     }
 }
 
@@ -233,10 +238,12 @@ pub fn room() -> Budget {
                     Some(mb) => Budget {
                         avail_mb: mb,
                         room: Ok(()),
+                        disk_ok: true,
                     },
                     None => Budget {
                         avail_mb: 0.0,
                         room: Err(t.to_string()),
+                        disk_ok: true,
                     },
                 },
             }
@@ -283,6 +290,12 @@ fn median(runs: &[u64]) -> Option<u64> {
     let mut last: Vec<u64> = runs.iter().rev().take(5).copied().collect();
     last.sort();
     last.get(last.len() / 2).copied()
+}
+
+/// When a running build should end: its start, its pauses and its estimate; one over its estimate
+/// ends soon, not now.
+fn end_of(e: &Entry, now: u64) -> u64 {
+    (e.since + e.paused_ms + e.est * 1000).max(now + 60_000)
 }
 
 /// A paused build goes on: its pause does not count as run time, and its stall readings start
@@ -440,7 +453,8 @@ impl Queue {
         if self.hold {
             return false; // builds were paused for memory: one at a time until there is room
         }
-        b.room.is_ok() && b.avail_mb - self.growth() >= w.mem + MARGIN_MB
+        // beside running builds: their memory and the disk (not the coarse 30 % memory gate)
+        b.disk_ok && b.avail_mb - self.growth() >= w.mem + MARGIN_MB
     }
 
     /// The predicted starts of the waiting builds, in the order they go: each waits until the
@@ -450,14 +464,7 @@ impl Queue {
         let mut ends: Vec<(u64, f64, String)> = self
             .running
             .iter()
-            .map(|e| {
-                (
-                    // a build over its estimate ends soon, not now
-                    (e.since + e.paused_ms + e.est * 1000).max(now + 60_000),
-                    e.mem.max(e.peak),
-                    e.build.clone(),
-                )
-            })
+            .map(|e| (end_of(e, now), e.mem.max(e.peak), e.build.clone()))
             .collect();
         let mut avail = if b.avail_mb.is_finite() && b.avail_mb < f64::MAX {
             b.avail_mb - self.growth()
@@ -523,7 +530,7 @@ impl Queue {
         let freed: f64 = self
             .running
             .iter()
-            .filter(|e| (e.since + e.est * 1000).max(now) <= s.at)
+            .filter(|e| end_of(e, now) <= s.at)
             .map(|e| e.mem.max(e.peak))
             .sum();
         b.avail_mb - self.growth() + freed - c.mem < head.mem + MARGIN_MB
@@ -628,7 +635,9 @@ impl Queue {
                 .is_some_and(|f| now.saturating_sub(f) >= STALL_IDLE_MS);
             let idle_share =
                 h.samples.iter().filter(|(_, i)| *i).count() as f64 / h.samples.len().max(1) as f64;
-            let over = now.saturating_sub(h.since) > STALL_OVER * h.est * 1000;
+            // its run time without its pauses
+            let ran = now.saturating_sub(h.since).saturating_sub(h.paused_ms);
+            let over = ran > STALL_OVER * h.est * 1000;
             let idle = watched && idle_share >= STALL_IDLE_SHARE;
             if !(client_gone || over && idle) {
                 i += 1;
@@ -692,7 +701,7 @@ impl Queue {
             }
         }
         // never paused longer than PAUSE_MAX_MS: resume it, hold new builds instead
-        for e in &mut self.running {
+        for e in self.running.iter_mut().chain(self.stalled.iter_mut()) {
             if e.paused_at
                 .is_some_and(|t| now.saturating_sub(t) >= PAUSE_MAX_MS)
             {
@@ -717,27 +726,39 @@ impl Queue {
             // lowest priority (highest class), newest first; an outside build counts as low (5).
             // A build resumed after PAUSE_MAX_MS is not paused again (the others still are).
             // Never a pid of 0 or 1 (a signal there reaches a whole group, or launchd).
+            // a hung (stalled) build still holds its memory: it counts as low too
+            let ok =
+                |e: &Entry| e.paused_at.is_none() && e.key != CLEAN_KEY && !e.capped && e.pid > 1;
             let inside = self
                 .running
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| {
-                    e.paused_at.is_none() && e.key != CLEAN_KEY && !e.capped && e.pid > 1
-                })
-                .map(|(i, e)| ((e.cls, e.since), true, i));
+                .filter(|(_, e)| ok(e))
+                .map(|(i, e)| ((e.cls, e.since), 0u8, i))
+                .chain(
+                    self.stalled
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| ok(e))
+                        .map(|(i, e)| ((5, e.since), 1u8, i)),
+                );
             let out = self
                 .outside
                 .iter()
                 .enumerate()
                 .filter(|(_, o)| o.paused_at.is_none() && !o.capped && o.pid > 1)
-                .map(|(i, o)| ((5, o.seen), false, i));
+                .map(|(i, o)| ((5, o.seen), 2u8, i));
             let pick = inside
                 .chain(out)
                 .max_by_key(|(k, _, _)| *k)
                 .map(|(_, a, i)| (a, i));
-            if let Some((is_inside, i)) = pick {
-                if is_inside {
-                    let e = &mut self.running[i];
+            if let Some((which, i)) = pick {
+                if which < 2 {
+                    let e = if which == 0 {
+                        &mut self.running[i]
+                    } else {
+                        &mut self.stalled[i]
+                    };
                     e.paused_at = Some(now);
                     acts.push(PauseAct::Pause(e.pid, e.build.clone()));
                 } else {
@@ -748,24 +769,33 @@ impl Queue {
                 self.last_pause = Some(now);
             }
         } else if room && !hang_risk && gap(self.last_resume) {
-            // the oldest paused first
-            let inside = self
-                .running
-                .iter()
-                .enumerate()
-                .filter_map(|(i, e)| e.paused_at.map(|t| (t, true, i)));
+            // the oldest paused first, once it has been paused PAUSE_GAP_MS (one good reading
+            // right after a pause is no room yet)
+            let held = |t: u64| now.saturating_sub(t) >= PAUSE_GAP_MS;
+            let inside =
+                self.running
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, e)| e.paused_at.filter(|t| held(*t)).map(|t| (t, 0u8, i)))
+                    .chain(self.stalled.iter().enumerate().filter_map(|(i, e)| {
+                        e.paused_at.filter(|t| held(*t)).map(|t| (t, 1u8, i))
+                    }));
             let out = self
                 .outside
                 .iter()
                 .enumerate()
-                .filter_map(|(i, o)| o.paused_at.map(|t| (t, false, i)));
+                .filter_map(|(i, o)| o.paused_at.filter(|t| held(*t)).map(|t| (t, 2u8, i)));
             let pick = inside
                 .chain(out)
                 .min_by_key(|(t, _, _)| *t)
                 .map(|(_, a, i)| (a, i));
-            if let Some((is_inside, i)) = pick {
-                if is_inside {
-                    let e = &mut self.running[i];
+            if let Some((which, i)) = pick {
+                if which < 2 {
+                    let e = if which == 0 {
+                        &mut self.running[i]
+                    } else {
+                        &mut self.stalled[i]
+                    };
                     resume_entry(e, now);
                     acts.push(PauseAct::Resume(e.pid, e.build.clone()));
                 } else {
@@ -776,7 +806,11 @@ impl Queue {
                 self.last_resume = Some(now);
             }
         }
-        let paused = self.running.iter().any(|e| e.paused_at.is_some())
+        let paused = self
+            .running
+            .iter()
+            .chain(&self.stalled)
+            .any(|e| e.paused_at.is_some())
             || self.outside.iter().any(|o| o.paused_at.is_some());
         // the hold ends once nothing is paused and the risk is gone (a warning is not a hang)
         if !hang_risk && !paused {
@@ -795,6 +829,7 @@ impl Queue {
     pub fn paused_pids(&self) -> Vec<i32> {
         self.running
             .iter()
+            .chain(&self.stalled)
             .filter(|e| e.paused_at.is_some())
             .map(|e| e.pid)
             .chain(
@@ -815,7 +850,11 @@ impl Queue {
         if let Some(i) = self.running.iter().position(|h| h.id == id) {
             let h = self.running.remove(i);
             // its run time without the time it spent paused
-            let held = now.saturating_sub(h.since).saturating_sub(h.paused_ms) / 1000;
+            let pause_now = h.paused_at.map_or(0, |t| now.saturating_sub(t));
+            let held = now
+                .saturating_sub(h.since)
+                .saturating_sub(h.paused_ms + pause_now)
+                / 1000;
             self.history.entry(h.key.clone()).or_default().push(held);
             let peak = h.peak.round() as u64;
             if peak > 0 {
@@ -995,39 +1034,49 @@ fn fields(line: &str) -> HashMap<&str, &str> {
     out
 }
 
-/// Sends one pause or resume: SIGSTOP or SIGCONT to the build's process tree (its daemon,
-/// workers and test JVMs), and to the Kotlin daemon when this is the only Gradle build (it then
-/// serves only this one). Only these two signals: a build is never killed. `stopped` keeps every
-/// pid stopped with a build, so all of them are resumed (children that were reparented too).
-/// Returns the log line.
+/// What a pause stops: the build's process tree (its daemon, workers and test JVMs), and the
+/// Kotlin daemon when this is the only Gradle build (it then serves only this one; an IDE that
+/// shares it waits too). None when `pid` is no live Gradle daemon now (it ended, or the pid is
+/// someone else's): nothing is stopped then. Never a protected process, pid 0 or 1.
+pub fn pause_pids(pid: i32, procs: &[crate::guard::Proc]) -> Option<Vec<i32>> {
+    if pid <= 1 || !procs.iter().any(|p| p.pid == pid && p.is_daemon()) {
+        return None;
+    }
+    let daemons = procs.iter().filter(|p| p.is_daemon()).count();
+    let kotlin = procs
+        .iter()
+        .filter(|p| daemons == 1 && p.command.contains("KotlinCompileDaemon"))
+        .map(|p| p.pid);
+    let ok = |p: &i32| *p > 1 && procs.iter().any(|x| x.pid == *p && !x.protected());
+    Some(
+        crate::guard::tree(pid, procs)
+            .into_iter()
+            .chain(kotlin)
+            .filter(ok)
+            .collect(),
+    )
+}
+
+/// Sends one pause or resume: SIGSTOP to what [`pause_pids`] names, or SIGCONT to what was
+/// stopped with the build. Only these two signals: a build is never killed. `stopped` keeps every
+/// pid stopped with a build. Returns the log line.
 pub fn send_pause(
     act: &PauseAct,
     procs: &[crate::guard::Proc],
     stopped: &mut HashMap<i32, Vec<i32>>,
     signal: &mut dyn FnMut(i32, i32),
 ) -> String {
-    let tree = |pid: i32| crate::guard::tree(pid, procs);
     match act {
-        PauseAct::Pause(pid, build) if *pid > 1 => {
-            let daemons = procs.iter().filter(|p| p.is_daemon()).count();
-            let kotlin = procs
-                .iter()
-                .filter(|p| {
-                    daemons == 1 && p.command.contains("KotlinCompileDaemon") && !p.protected()
-                })
-                .map(|p| p.pid);
-            let pids: Vec<i32> = tree(*pid)
-                .into_iter()
-                .chain(kotlin)
-                .filter(|p| *p > 1)
-                .collect();
-            for p in &pids {
-                signal(*p, libc::SIGSTOP);
+        PauseAct::Pause(pid, build) => match pause_pids(*pid, procs) {
+            Some(pids) => {
+                stopped.insert(*pid, pids.clone());
+                for p in pids {
+                    signal(p, libc::SIGSTOP);
+                }
+                format!("paused for memory (SIGSTOP, never killed): {build} · pid {pid}")
             }
-            stopped.insert(*pid, pids);
-            format!("paused for memory (SIGSTOP, never killed): {build} · pid {pid}")
-        }
-        PauseAct::Pause(pid, build) => format!("not paused: {build} has no usable pid ({pid})"),
+            None => format!("not paused: {build} (pid {pid}) is no running Gradle build now"),
+        },
         PauseAct::Resume(pid, build) => {
             resume_pids(*pid, procs, stopped, signal);
             format!("resumed after a memory pause: {build} · pid {pid}")
@@ -1035,7 +1084,7 @@ pub fn send_pause(
     }
 }
 
-/// SIGCONT to everything stopped with `pid`, and to its tree now.
+/// SIGCONT to everything stopped with `pid` that still exists, and to its tree now.
 fn resume_pids(
     pid: i32,
     procs: &[crate::guard::Proc],
@@ -1046,7 +1095,11 @@ fn resume_pids(
     pids.extend(crate::guard::tree(pid, procs));
     pids.sort();
     pids.dedup();
-    for p in pids.into_iter().filter(|p| *p > 1) {
+    // a pid that is gone may be someone else's by now; protected processes were never stopped
+    for p in pids
+        .into_iter()
+        .filter(|p| *p > 1 && procs.iter().any(|x| x.pid == *p && !x.protected()))
+    {
         signal(p, libc::SIGCONT);
     }
 }
@@ -1102,7 +1155,8 @@ pub fn resume_left(dir: &Path) {
 pub fn hang_risk(now: &crate::guard::Reading, before: Option<&crate::guard::Reading>) -> bool {
     use crate::guard::Level;
     now.level() == Level::Critical
-        && before.is_none_or(|b| {
+        // a single reading is no trend (at start, or after a gap): wait for the next one
+        && before.is_some_and(|b| {
             now.free_pct <= b.free_pct && now.swap_free_mb <= b.swap_free_mb + 100.0
         })
 }
@@ -1119,6 +1173,9 @@ fn lock(q: &Mutex<Queue>) -> std::sync::MutexGuard<'_, Queue> {
 
 /// What was stopped for memory, shared with the guard so it can resume it when it quits.
 pub type Stopped = Arc<Mutex<HashMap<i32, Vec<i32>>>>;
+
+/// Set when the guard quits: the queue stops nothing more (it resumes everything then).
+pub static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// One tick: readings, stalls, memory pauses, then the next builds. `stopped`: what the queue
 /// SIGSTOPped (root pid -> pids). `readings`: the last 30 s of memory readings.
@@ -1186,10 +1243,22 @@ fn tick(
         let mut stopped = stopped
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
+            return; // the guard quits and resumes everything: stop nothing more
+        }
         let mut kill = |pid: i32, sig: i32| unsafe {
             libc::kill(pid, sig);
         };
+        // the processes as they are now (the reading above took a while)
+        let procs = crate::guard::processes();
         for a in &acts {
+            if let PauseAct::Pause(pid, _) = a
+                && let Some(pids) = pause_pids(*pid, &procs)
+            {
+                // on disk before the signal: a guard that dies now still resumes it
+                stopped.insert(*pid, pids);
+                save_paused(dir, &stopped);
+            }
             crate::guard::log(&send_pause(a, &procs, &mut stopped, &mut kill));
         }
         // anything stopped that the queue no longer counts as paused (it left, ended, or moved
@@ -1241,8 +1310,13 @@ pub fn serve(
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 resume_everything(&mut s, "the queue's loop failed");
                 save_paused(&tick_dir, &s);
-                for e in &mut lock(&tick_q).running {
+                let mut q = lock(&tick_q);
+                let q = &mut *q;
+                for e in q.running.iter_mut().chain(q.stalled.iter_mut()) {
                     e.paused_at = None;
+                }
+                for o in &mut q.outside {
+                    o.paused_at = None;
                 }
             }
         }
@@ -1346,6 +1420,7 @@ mod tests {
         Budget {
             avail_mb: 0.0,
             room: Ok(()),
+            disk_ok: true,
         }
     }
 
@@ -1357,6 +1432,7 @@ mod tests {
         Budget {
             avail_mb,
             room: Ok(()),
+            disk_ok: true,
         }
     }
 
@@ -1841,19 +1917,145 @@ mod tests {
     }
 
     #[test]
+    fn a_hung_build_still_holding_memory_can_be_paused_too() {
+        let mut q = Queue::default();
+        running(&mut q, 2, 11, 0);
+        let min = 60_000;
+        // it hangs: its client ended, it moves to the stalled list, its memory stays
+        q.running[0].client = Some(99);
+        stall(&mut q, min, Some(1.0), Some(false));
+        stall(&mut q, min + CLIENT_GONE_MS, Some(1.0), Some(false));
+        assert!(q.running.is_empty() && q.stalled.len() == 1);
+        assert_eq!(
+            q.pressure(2 * min, true, false, &[]),
+            [PauseAct::Pause(11, "p11".into())]
+        );
+        assert_eq!(q.paused_pids(), [11]);
+        assert_eq!(
+            q.pressure(3 * min, false, true, &[]),
+            [PauseAct::Resume(11, "p11".into())]
+        );
+    }
+
+    #[test]
+    fn a_pause_stops_only_a_live_gradle_daemon_and_resumes_only_live_pids() {
+        let p = |pid: i32, ppid: i32, command: &str| crate::guard::Proc {
+            pid,
+            ppid,
+            cpu: 50.0,
+            rss_mb: 1000.0,
+            stopped: false,
+            command: command.into(),
+        };
+        let procs = [
+            p(
+                100,
+                1,
+                "java ... org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.10",
+            ),
+            p(101, 100, "java ... GradleWorkerMain"),
+            p(102, 100, "/usr/libexec/WindowServer"), // protected, never stopped
+            p(300, 1, "vim notes.txt"),               // a reused pid: not Gradle
+        ];
+        assert_eq!(pause_pids(100, &procs), Some(vec![100, 101]));
+        assert_eq!(pause_pids(300, &procs), None, "not a Gradle daemon");
+        assert_eq!(pause_pids(555, &procs), None, "gone");
+        let mut sent = Vec::new();
+        let msg = send_pause(
+            &PauseAct::Pause(300, "x".into()),
+            &procs,
+            &mut HashMap::new(),
+            &mut |p, s| sent.push((p, s)),
+        );
+        assert!(sent.is_empty() && msg.starts_with("not paused"), "{msg}");
+        // resume: a stopped pid that is gone since is not signalled (it may be someone else's)
+        let mut stopped: HashMap<i32, Vec<i32>> = [(100, vec![100, 101, 777])].into();
+        send_pause(
+            &PauseAct::Resume(100, "app".into()),
+            &procs,
+            &mut stopped,
+            &mut |p, s| sent.push((p, s)),
+        );
+        let mut conts: Vec<i32> = sent.iter().map(|(p, _)| *p).collect();
+        conts.sort();
+        assert_eq!(conts, [100, 101], "not 777 (gone), not 102 (protected)");
+    }
+
+    #[test]
+    fn a_pause_lasts_at_least_half_a_minute() {
+        let mut q = Queue::default();
+        running(&mut q, 4, 11, 0);
+        let s = 1000;
+        q.pressure(10 * s, true, false, &[]);
+        assert!(
+            q.pressure(13 * s, false, true, &[]).is_empty(),
+            "one good reading 3 s later"
+        );
+        assert_eq!(
+            q.pressure(40 * s, false, true, &[]),
+            [PauseAct::Resume(11, "p11".into())]
+        );
+    }
+
+    #[test]
+    fn a_build_that_ends_while_paused_records_its_run_time_only() {
+        let mut q = Queue::default();
+        let id = running(&mut q, 4, 11, 0);
+        let min = 60_000;
+        q.pressure(4 * min, true, false, &[]);
+        q.leave(id, 14 * min); // killed while paused, 10 min into its pause
+        assert_eq!(q.history["p11|assembleDebug"], [4 * 60]);
+    }
+
+    #[test]
+    fn beside_running_builds_only_memory_and_disk_count() {
+        // the coarse gate says memory 25 % free, but the budget holds the next build
+        let low_pct = Budget {
+            avail_mb: 20_000.0,
+            room: Err("memory 25% free (needs 30%)".into()),
+            disk_ok: true,
+        };
+        let mut q = Queue::default();
+        running(&mut q, 4, 1, 0);
+        q.join(4, 2, "b|lintDebug", "b", 1, None);
+        assert_eq!(q.dispatch(2, &low_pct).len(), 1, "fits in memory: starts");
+        let mut q = Queue::default();
+        running(&mut q, 4, 1, 0);
+        q.join(4, 2, "b|lintDebug", "b", 1, None);
+        let no_disk = Budget {
+            disk_ok: false,
+            ..low_pct
+        };
+        assert!(
+            q.dispatch(2, &no_disk).is_empty(),
+            "under 20 GB of disk: waits"
+        );
+    }
+
+    #[test]
     fn the_hang_risk_is_critical_memory_that_is_not_getting_better() {
         let r = |free_pct, swap_free_mb| crate::guard::Reading {
             free_pct,
             swap_free_mb,
             disk_free_gb: 50.0,
         };
-        assert!(hang_risk(&r(10, 5000.0), None), "critical");
+        assert!(
+            !hang_risk(&r(10, 5000.0), None),
+            "one reading is no trend: wait for the next"
+        );
+        assert!(
+            hang_risk(&r(10, 5000.0), Some(&r(10, 5000.0))),
+            "critical and not better"
+        );
         assert!(hang_risk(&r(10, 5000.0), Some(&r(11, 5000.0))), "falling");
         assert!(
             !hang_risk(&r(11, 5000.0), Some(&r(10, 5000.0))),
             "rising again: wait"
         );
-        assert!(!hang_risk(&r(30, 5000.0), None), "not critical");
+        assert!(
+            !hang_risk(&r(30, 5000.0), Some(&r(30, 5000.0))),
+            "not critical"
+        );
         assert!(
             hang_risk(&r(30, 600.0), Some(&r(30, 650.0))),
             "swap room under 700 MB, falling"
@@ -1942,6 +2144,7 @@ mod tests {
         let low = || Budget {
             avail_mb: 0.0,
             room: Err("memory 25% free (needs 30%)".to_string()),
+            disk_ok: true,
         };
         let mut q = Queue::default();
         q.join(2, 1, "app|assembleRelease", "release", 0, None);
@@ -1981,6 +2184,7 @@ mod tests {
         let low = || Budget {
             avail_mb: 0.0,
             room: Err("disk 4 GB free (needs 20 GB)".to_string()),
+            disk_ok: true,
         };
         let mut q = Queue::default();
         q.join(2, 1, "app|assembleRelease", "release", 0, None);

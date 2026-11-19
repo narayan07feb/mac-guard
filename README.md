@@ -23,11 +23,13 @@ next build takes a free slot only while the Mac has 30% memory, 0.7 GB swap room
 builds run at once when they fit: each build's peak memory is learned (history.tsv, median of the
 last five; else 7 GB unit tests, 5 GB assemble/bundle, 2 GB lint, 4 GB other), and one more starts
 only while the memory free for builds, less what the running ones may still grow, holds its
-estimate and a 4 GB margin. A smaller build may pass a bigger one only when it does not delay it.
+estimate and a 4 GB margin, and the disk has 20 GB free (beside running builds the 30% memory gate
+does not apply: the budget replaces it). A smaller build may pass a bigger one only when it does not delay it.
 The plan predicts each start ("starts ~HH:MM (after X ends, frees ~N GB)").
-When memory is critical and not getting better, the queue pauses the lowest-priority, newest build
-(SIGSTOP to its tree; the Kotlin daemon too when it is the only build), one every 30 s, and resumes
-the oldest paused first once memory is normal; "Paused: <build> (memory)" in the plan, each pause
+When memory is critical and not getting better (two readings), the queue pauses the lowest-priority,
+newest build, a hung one included (SIGSTOP to its tree; the Kotlin daemon too when it is the only
+Gradle build, so an IDE sharing that daemon waits as well), one every 30 s, and resumes the oldest
+paused first once memory is normal and it has been paused at least 30 s; "Paused: <build> (memory)" in the plan, each pause
 and resume in the log. A build is never paused more than 20 minutes (then it resumes and new
 builds wait instead) and never killed. A hung build (its gradlew client ended, or 3 times over its
 estimate and idle in 80% of 15 minutes of readings) gives its place on; it is not stopped, the log

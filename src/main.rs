@@ -182,7 +182,8 @@ fn guard_thread(
             }
             Ok(Cmd::Quit) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 guard::resume_all(&mut s, "guard quit");
-                // and what the queue paused for memory
+                // and what the queue paused for memory (it stops nothing more from now)
+                queue::QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
                 let mut st = stopped
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
