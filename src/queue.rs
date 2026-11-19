@@ -35,10 +35,13 @@
 //!
 //! Builds outside the queue (owner, 19 Nov: "pause all the gradle process which is not in the
 //! queue"): a busy Gradle daemon the queue does not know (an IDE sync, a build started before the
-//! init script) joins the queue by its class as "<folder> (outside the queue)". While it waits it
-//! is stopped (SIGSTOP to its tree, never killed) and the plan says "Paused: ... waits its turn";
-//! on its turn it is resumed. Alone (nothing else runs) it runs at once. It ends when its daemon
-//! has been idle 1 minute. A daemon busy within 1 minute of its queued build's end is that build
+//! init script) joins the queue as a running build "<folder> (outside the queue)": it counts in
+//! the memory budget, so queued builds wait for it. It is never stopped for being outside (19 Nov
+//! 20:19: a stopped daemon held the shared ~/.gradle locks and every other build waited 13
+//! minutes). It ends when its daemon has been idle 1 minute.
+//!
+//! Lock wait: when a build is paused for memory and a running build uses no CPU for 1 minute, the
+//! paused one may hold a lock it needs: every paused build is resumed at once and not paused again. A daemon busy within 1 minute of its queued build's end is that build
 //! finishing, not a new one.
 //!
 //! Stalled holder: a build gives the slot back when its connection closes, but a build that hangs
@@ -84,6 +87,8 @@ pub const MARGIN_MB: f64 = 4096.0;
 const LEFT_GRACE_MS: u64 = 60_000;
 /// An outside build whose daemon has been idle this long has ended.
 const OUTSIDE_IDLE_MS: u64 = 60_000;
+/// A running build with no CPU this long while another is paused waits on its lock.
+const LOCK_WAIT_MS: u64 = 60_000;
 pub const PAUSE_MAX_MS: u64 = 20 * 60 * 1000;
 /// One pause (or resume) at a time: the next one waits this long, so the last one can act.
 pub const PAUSE_GAP_MS: u64 = 30 * 1000;
@@ -130,6 +135,8 @@ pub struct Entry {
     pub outside: bool,
     pub frozen: bool,
     idle_since: Option<u64>,
+    /// Since when it has used no CPU (for [`Queue::lock_wait`]).
+    lock_idle: Option<u64>,
 }
 
 /// A Gradle build running outside the queue (an IDE sync): paused for memory like the others.
@@ -170,8 +177,6 @@ impl Budget {
 pub enum PauseAct {
     Pause(i32, String),
     Resume(i32, String),
-    /// A build outside the queue: stopped until its turn.
-    Hold(i32, String),
     /// Its turn: it goes on.
     Turn(i32, String),
 }
@@ -447,6 +452,7 @@ impl Queue {
             outside: false,
             frozen: false,
             idle_since: None,
+            lock_idle: None,
         };
         // a running build's own daemon: the same build, or its next one; never behind itself
         if pid > 0 && self.running.iter().any(|h| h.pid == pid) {
@@ -490,23 +496,72 @@ impl Queue {
                 now,
                 None,
             );
-            if let Some(e) = self.waiting.iter_mut().find(|e| e.id == id) {
+            // never stopped for being outside (19 Nov 20:19: a stopped daemon held ~/.gradle
+            // locks and every build waited 13 min): it runs, and counts in the memory budget
+            if let Some(i) = self.waiting.iter().position(|e| e.id == id) {
+                let mut e = self.waiting.remove(i);
                 e.outside = true;
+                self.running.push(e);
             }
         }
     }
 
-    /// After [`Queue::dispatch`]: stop the outside builds that wait, resume those whose turn came.
+    /// After [`Queue::dispatch`]: resume any outside build still marked stopped (none are stopped
+    /// for being outside any more; this only lets go of one an older guard stopped).
     pub fn outside_acts(&mut self) -> Vec<PauseAct> {
         let mut acts = Vec::new();
         for e in self.running.iter_mut().filter(|e| e.outside && e.frozen) {
             e.frozen = false;
             acts.push(PauseAct::Turn(e.pid, e.build.clone()));
         }
-        for e in self.waiting.iter_mut().filter(|e| e.outside && !e.frozen) {
-            e.frozen = true;
-            acts.push(PauseAct::Hold(e.pid, e.build.clone()));
+        acts
+    }
+
+    /// A paused build may hold a lock the running ones need (19 Nov 20:19: a stopped daemon held
+    /// the shared ~/.gradle locks and every build waited 13 min). When something is paused and a
+    /// running build has used no CPU for LOCK_WAIT_MS since then, every paused build is resumed at
+    /// once, and no running build is paused again (capped) until memory has been normal for a
+    /// while; new builds wait for room (hold).
+    pub fn lock_wait(&mut self, now: u64, cpu: &dyn Fn(i32) -> Option<f64>) -> Vec<PauseAct> {
+        let first_pause = self
+            .running
+            .iter()
+            .chain(&self.stalled)
+            .filter_map(|e| e.paused_at)
+            .chain(self.outside.iter().filter_map(|o| o.paused_at))
+            .min();
+        let mut stuck = false;
+        for e in self
+            .running
+            .iter_mut()
+            .filter(|e| e.paused_at.is_none() && e.key != CLEAN_KEY)
+        {
+            if cpu(e.pid).is_some_and(|c| c >= crate::guard::BUSY_CPU) {
+                e.lock_idle = None;
+            } else {
+                let t = *e.lock_idle.get_or_insert(now);
+                stuck |= first_pause.is_some_and(|p| now.saturating_sub(t.max(p)) >= LOCK_WAIT_MS);
+            }
         }
+        let mut acts = Vec::new();
+        if !stuck {
+            return acts;
+        }
+        // none is paused again until memory has been normal for a while: the builds share locks
+        for e in self.running.iter_mut().chain(self.stalled.iter_mut()) {
+            e.capped = true;
+            if e.paused_at.is_some() {
+                resume_entry(e, now);
+                acts.push(PauseAct::Resume(e.pid, e.build.clone()));
+            }
+        }
+        for o in self.outside.iter_mut().filter(|o| o.paused_at.is_some()) {
+            o.paused_at = None;
+            o.capped = true;
+            acts.push(PauseAct::Resume(o.pid, o.name.clone()));
+        }
+        self.hold = true;
+        self.last_resume = Some(now);
         acts
     }
 
@@ -1296,18 +1351,6 @@ pub fn send_pause(
     signal: &mut dyn FnMut(i32, i32),
 ) -> String {
     match act {
-        PauseAct::Hold(pid, build) => match pause_pids(*pid, procs) {
-            Some(pids) => {
-                stopped.insert(*pid, pids.clone());
-                for p in pids {
-                    signal(p, libc::SIGSTOP);
-                }
-                format!(
-                    "paused (SIGSTOP, never killed): {build} · pid {pid}: it waits its turn in the queue"
-                )
-            }
-            None => format!("not paused: {build} (pid {pid}) is no running Gradle build now"),
-        },
         PauseAct::Turn(pid, build) => {
             resume_pids(*pid, procs, stopped, signal);
             format!("resumed, its turn in the queue: {build} · pid {pid}")
@@ -1499,8 +1542,13 @@ fn tick(
             }
             None => Vec::new(),
         };
-        q.dispatch(now, &b);
         let mut acts = acts;
+        let freed = q.lock_wait(now, &cpu);
+        if !freed.is_empty() {
+            stalls.push("a running build made no progress while another was paused (a lock): resumed every paused build".into());
+        }
+        acts.extend(freed);
+        q.dispatch(now, &b);
         acts.extend(q.outside_acts());
         (stalls, acts, q.paused_pids())
     };
@@ -1520,7 +1568,7 @@ fn tick(
         libc::kill(pid, sig);
     };
     for a in &acts {
-        if let PauseAct::Pause(pid, _) | PauseAct::Hold(pid, _) = a
+        if let PauseAct::Pause(pid, _) = a
             && let Some(pids) = pause_pids(*pid, &procs)
         {
             // on disk before the signal: a guard that dies now still resumes it
@@ -2480,64 +2528,79 @@ mod tests {
     }
 
     #[test]
-    fn a_build_outside_the_queue_waits_stopped_for_its_turn_unless_nothing_else_runs() {
-        // owner, 19 Nov: "pause all the gradle process which is not in the queue"
+    fn a_build_outside_the_queue_runs_counts_in_the_budget_and_is_never_stopped_for_it() {
+        // 19 Nov 20:19: a daemon stopped for being outside held the ~/.gradle locks: deadlock
         let min = 60_000;
-        // alone (nothing runs, no release build): it runs at once, never stopped
         let mut q = Queue::default();
-        q.take_outside(0, &[(50, "ide".into())]);
-        assert_eq!(q.dispatch(0, &tight()).len(), 1);
-        assert!(q.outside_acts().is_empty(), "it runs: nothing to stop");
-        assert!(q.running[0].outside && q.running[0].build == "ide (outside the queue)");
-        // beside a running build: it is stopped and gets a place in the queue
-        let mut q = Queue::default();
-        let a = running(&mut q, 2, 10, 0); // a release build
+        let a = running(&mut q, 2, 10, 0);
         q.take_outside(min, &[(50, "ide".into())]);
-        q.take_outside(min, &[(50, "ide".into())]); // seen again: still one place
-        assert!(q.dispatch(min, &tight()).is_empty());
-        assert_eq!(
-            q.outside_acts(),
-            [PauseAct::Hold(50, "ide (outside the queue)".into())]
-        );
-        assert!(q.outside_acts().is_empty(), "stopped once");
-        assert_eq!(q.paused_pids(), [50], "the executor keeps it stopped");
+        q.take_outside(min, &[(50, "ide".into())]); // seen again: still one
+        assert_eq!(q.running.len(), 2, "it runs beside the others");
+        assert!(q.running[1].outside && q.running[1].build == "ide (outside the queue)");
         assert!(
-            q.plan(min, &tight())
-                .iter()
-                .any(|l| l
-                    == "Paused: ide (outside the queue) · pid 50 · waits its turn in the queue"),
-            "{:?}",
-            q.plan(min, &tight())
-        );
-        // its turn: the release build ends, it starts and is resumed
-        q.leave(a, 2 * min);
-        assert_eq!(q.dispatch(2 * min, &tight()).len(), 1);
-        assert_eq!(
-            q.outside_acts(),
-            [PauseAct::Turn(50, "ide (outside the queue)".into())]
+            q.outside_acts().is_empty(),
+            "never stopped for being outside"
         );
         assert!(q.paused_pids().is_empty());
-        // it ends once its daemon has been idle for a minute
-        let busy = |_: i32| Some(100.0);
+        // it counts in the budget: a queued build waits for room beside it
+        q.leave(a, 2 * min);
+        q.join(4, 60, "b|testDebugUnitTest", "b", 2 * min, None);
+        assert!(
+            q.dispatch(2 * min, &tight()).is_empty(),
+            "the outside build holds the memory"
+        );
+        // it ends once its daemon has been idle for a minute; then the queued one starts
         let idle = |_: i32| Some(0.0);
-        assert!(q.outside_done(3 * min, &busy).is_empty());
-        assert!(q.outside_done(4 * min, &idle).is_empty(), "idle a moment");
+        assert!(q.outside_done(3 * min, &idle).is_empty(), "idle a moment");
         assert_eq!(
-            q.outside_done(5 * min, &idle),
+            q.outside_done(4 * min, &idle),
             ["ended: ide (outside the queue)"]
         );
-        assert!(q.running.is_empty());
+        assert_eq!(q.dispatch(4 * min, &tight()).len(), 1);
         // the daemon that just ended a queued build is not taken for an outside build
-        q.take_outside(5 * min + 1, &[(50, "ide".into())]);
-        assert!(q.waiting.is_empty(), "pid 50 left the queue a moment ago");
-        q.take_outside(5 * min + LEFT_GRACE_MS, &[(50, "ide".into())]);
-        assert_eq!(q.waiting.len(), 1, "busy again later: a new outside build");
-        // a waiting outside build whose daemon is gone leaves the queue
+        q.take_outside(4 * min + 1, &[(50, "ide".into())]);
+        assert_eq!(q.running.len(), 1, "pid 50 left the queue a moment ago");
+        q.take_outside(4 * min + LEFT_GRACE_MS, &[(50, "ide".into())]);
+        assert_eq!(q.running.len(), 2, "busy again later: a new outside build");
+    }
+
+    #[test]
+    fn a_paused_build_that_holds_a_lock_is_resumed_once_a_running_one_makes_no_progress() {
+        let s = 1000;
         let mut q = Queue::default();
-        running(&mut q, 4, 10, 0);
-        q.take_outside(min, &[(51, "x".into())]);
-        q.outside_done(min, &|p| (p == 10).then_some(100.0));
-        assert!(q.waiting.is_empty());
+        running(&mut q, 4, 11, 0);
+        running(&mut q, 4, 12, s);
+        assert_eq!(
+            q.pressure(10 * s, true, false, &[]),
+            [PauseAct::Pause(12, "p12".into())]
+        );
+        // p11 idle before the pause does not count; busy resets it
+        let cpu11 = |c: f64| move |p: i32| Some(if p == 11 { c } else { 0.0 });
+        assert!(q.lock_wait(5 * s, &cpu11(0.0)).is_empty());
+        assert!(
+            q.lock_wait(60 * s, &cpu11(0.0)).is_empty(),
+            "59 s since the pause"
+        );
+        assert!(
+            q.lock_wait(65 * s, &cpu11(200.0)).is_empty(),
+            "it works: no lock"
+        );
+        assert!(q.lock_wait(70 * s, &cpu11(0.0)).is_empty());
+        assert!(q.lock_wait(129 * s, &cpu11(0.0)).is_empty());
+        assert_eq!(
+            q.lock_wait(130 * s, &cpu11(0.0)),
+            [PauseAct::Resume(12, "p12".into())],
+            "no progress for 60 s while p12 is paused: p12 holds its lock"
+        );
+        assert!(q.hold, "new builds wait for room");
+        assert!(
+            q.pressure(200 * s, true, false, &[]).is_empty(),
+            "no build is paused again until memory is normal (they share locks)"
+        );
+        // nothing paused: an idle build is no lock wait
+        let mut r = Queue::default();
+        running(&mut r, 4, 11, 0);
+        assert!(r.lock_wait(500 * s, &cpu11(0.0)).is_empty());
     }
 
     #[test]
