@@ -15,8 +15,9 @@
 //! Memory: each build's peak memory (its daemon, workers and test JVMs) is measured and kept in
 //! history.tsv beside its time; its estimate is the median of the last five, else 7 GB for unit
 //! tests, 5 GB for assemble and bundle, 2 GB for lint, 4 GB for the rest. With nothing running,
-//! the next build starts while the Mac has room (30 % memory free, 0.7 GB swap room, 20 GB disk
-//! free), or after waiting 20 minutes. Beside running builds, one more starts only when the memory
+//! the next build always starts at once (owner, 19 Nov: "we should allow at least one if there is
+//! no release build"): the disk and memory gates and the memory hold only keep the 2nd and later
+//! builds waiting. Beside running builds, one more starts only when the memory
 //! free for builds, less what the running ones may still grow to their estimate, holds its estimate
 //! and a 4 GB margin, and the disk has 20 GB free (the 30 % gate gives way to the budget then). A later build that fits may pass the first one only when it does not push
 //! the first one's predicted start back (backfill). The plan predicts each start: "starts ~HH:MM
@@ -27,7 +28,8 @@
 //! build outside the queue or a hung one counts as low), is paused: SIGSTOP to its process tree,
 //! and to the Kotlin daemon when it is the only build (an IDE sharing it waits too). One every 30 s
 //! while the risk lasts; once memory is normal, the oldest paused (paused at least 30 s) is resumed
-//! first, one every 30 s. No new build starts while one is paused (in the queue or outside it). A build paused 20
+//! first, one every 30 s. Unless a release build runs, the last running build is never paused, and
+//! when all are paused one is resumed at once: at least one build always runs. No new build starts while one is paused (in the queue or outside it). A build paused 20
 //! minutes is resumed anyway and new builds wait for room instead. Builds are never killed; a
 //! guard that stopped resumes what it left paused (`queue-paused`).
 //!
@@ -55,7 +57,6 @@ pub const GATE_FREE_PCT: u32 = 30;
 /// The guard's "critical" swap line, on swap room (swap-file free plus disk above the reserve).
 pub const GATE_SWAP_MB: f64 = crate::guard::CRITICAL_SWAP_MB;
 pub const GATE_DISK_GB: f64 = 20.0;
-pub const GATE_MAX_MS: u64 = 20 * 60 * 1000;
 /// The key `mac-guard clean` joins with (clean.rs).
 pub const CLEAN_KEY: &str = "mac-guard-clean";
 /// A holder this many times over its estimate, idle for STALL_IDLE_MS, gives the slot on.
@@ -82,6 +83,9 @@ pub struct Entry {
     pub id: u64,
     pub pid: i32,
     pub cls: u64,
+    /// A release or bundle build (class 2 when it joined): only it may make others wait with
+    /// nothing else running, and keep the memory pause from leaving none running.
+    pub release: bool,
     pub key: String,
     pub build: String,
     /// Estimated seconds in the slot.
@@ -390,6 +394,7 @@ impl Queue {
         stream: Option<UnixStream>,
     ) -> u64 {
         let known = self.known(key);
+        let release = cls == 2;
         let cls = if known.is_some_and(|s| s <= QUICK_S) {
             0
         } else {
@@ -400,6 +405,7 @@ impl Queue {
             id: self.next_id,
             pid,
             cls,
+            release,
             key: key.to_string(),
             build: build.to_string(),
             est: known.unwrap_or(default_est(cls)),
@@ -426,6 +432,30 @@ impl Queue {
         }
         self.waiting.push(e);
         self.next_id
+    }
+
+    /// Starts the first waiting build now, whatever the gates say (the owner asked for it: menu,
+    /// or `mac-guard queue run`). Returns its name; None when nothing waits.
+    pub fn start_next(&mut self, now: u64) -> Option<String> {
+        loop {
+            self.waiting.sort_by_key(|e| rank(e, now));
+            if self.waiting.is_empty() {
+                return None;
+            }
+            let mut e = self.waiting.remove(0);
+            e.since = now;
+            e.sampled_from = None;
+            e.client_gone = None;
+            let sent = match &mut e.stream {
+                Some(s) => writeln!(s, "GO est={}", e.est).is_ok(),
+                None => true,
+            };
+            if sent {
+                let name = e.build.clone();
+                self.running.push(e);
+                return Some(name);
+            } // it left without us noticing yet: the next one
+        }
     }
 
     /// Whether build `id` shares a running build's place (it got `GO` at once).
@@ -464,14 +494,15 @@ impl Queue {
         if w.key == CLEAN_KEY {
             return true; // frees disk and builds nothing
         }
+        // owner, 19 Nov: "we should allow at least one if there is no release build": with
+        // nothing running, one build always starts, whatever the disk or memory gate says (the
+        // gates and the memory hold only keep the 2nd and later ones waiting)
+        let _ = now;
+        if !self.real_running() {
+            return true;
+        }
         if self.any_paused() {
             return false; // memory ran out: nothing new while a build is paused
-        }
-        let waited = now.saturating_sub(w.since) >= GATE_MAX_MS;
-        if !self.real_running() {
-            // alone: the coarse gate (not while held), or it waited long enough (even when held:
-            // nothing runs, so nobody waits forever)
-            return (b.room.is_ok() && !self.hold) || waited;
         }
         if self.hold {
             return false; // builds were paused for memory: one at a time until there is room
@@ -765,7 +796,19 @@ impl Queue {
             }
         }
         let gap = |t: Option<u64>| t.is_none_or(|t| now.saturating_sub(t) >= PAUSE_GAP_MS);
-        if hang_risk && gap(self.last_pause) {
+        // owner, 19 Nov: unless a release build runs, at least one build keeps running: the last
+        // one is never paused, and when all are paused one is resumed at once
+        let release = self.running.iter().chain(&self.stalled).any(|e| e.release);
+        let unpaused = self
+            .running
+            .iter()
+            .chain(&self.stalled)
+            .filter(|e| e.key != CLEAN_KEY && e.paused_at.is_none())
+            .count()
+            + self.outside.iter().filter(|o| o.paused_at.is_none()).count();
+        let any_paused = self.any_paused();
+        let keep_one = !release && unpaused == 0 && any_paused;
+        if hang_risk && gap(self.last_pause) && (release || unpaused > 1) {
             // lowest priority (highest class), newest first; an outside build counts as low (5).
             // A build resumed after PAUSE_MAX_MS is not paused again (the others still are).
             // Never a pid of 0 or 1 (a signal there reaches a whole group, or launchd).
@@ -821,10 +864,10 @@ impl Queue {
                 }
                 self.last_pause = Some(now);
             }
-        } else if room && !hang_risk && gap(self.last_resume) {
+        } else if keep_one || room && !hang_risk && gap(self.last_resume) {
             // the oldest paused first, once it has been paused PAUSE_GAP_MS (one good reading
             // right after a pause is no room yet)
-            let held = |t: u64| now.saturating_sub(t) >= PAUSE_GAP_MS;
+            let held = |t: u64| keep_one || now.saturating_sub(t) >= PAUSE_GAP_MS;
             let inside =
                 self.running
                     .iter()
@@ -998,17 +1041,9 @@ impl Queue {
                 clock(s.since)
             ));
         }
-        if let (Some(why), Some(oldest)) =
-            (&self.held_for, self.waiting.iter().map(|e| e.since).min())
-        {
-            if self.real_running() || self.hold {
-                lines.push(format!("Waiting for room: {why}"));
-            } else {
-                lines.push(format!(
-                    "Waiting for room: {why} · starts anyway by ~{}",
-                    clock(oldest + GATE_MAX_MS)
-                ));
-            }
+        // only beside a running build (with nothing running, one always starts)
+        if let Some(why) = self.held_for.as_ref().filter(|_| !self.waiting.is_empty()) {
+            lines.push(format!("Waiting for room: {why}"));
         }
         let starts = self.starts(now, b);
         for (i, (id, s)) in starts.iter().enumerate() {
@@ -1017,8 +1052,6 @@ impl Queue {
             };
             let why = match &s.after {
                 _ if self.any_paused() || self.hold => " (after the memory pause)".to_string(),
-                // nothing runs and the Mac is short: it starts when there is room
-                _ if !self.real_running() && b.room.is_err() => " (when there is room)".to_string(),
                 Some((name, freed)) => format!(" (after {name} ends, frees ~{:.1} GB)", gb(*freed)),
                 None => String::new(),
             };
@@ -1469,6 +1502,16 @@ fn handle(conn: UnixStream, q: Arc<Mutex<Queue>>, room: fn() -> Budget) {
         );
         return;
     }
+    if first.trim() == "RUN" {
+        let started = lock(&q).start_next(now);
+        let msg = match started {
+            Some(b) => format!("started now: {b}"),
+            None => "no build waits".to_string(),
+        };
+        crate::guard::log(&format!("asked to start the next build: {msg}"));
+        let _ = writeln!(out, "{msg}");
+        return;
+    }
     if !first.starts_with("JOIN ") {
         return;
     }
@@ -1522,8 +1565,17 @@ fn handle(conn: UnixStream, q: Arc<Mutex<Queue>>, room: fn() -> Budget) {
 
 /// Asks a running mac-guard for the plan.
 pub fn ask_plan(dir: &Path) -> Option<String> {
+    ask(dir, "PLAN")
+}
+
+/// Asks a running mac-guard to start the next waiting build now.
+pub fn ask_run(dir: &Path) -> Option<String> {
+    ask(dir, "RUN")
+}
+
+fn ask(dir: &Path, what: &str) -> Option<String> {
     let mut s = UnixStream::connect(socket_path(dir)).ok()?;
-    writeln!(s, "PLAN").ok()?;
+    writeln!(s, "{what}").ok()?;
     let mut text = String::new();
     std::io::Read::read_to_string(&mut s, &mut text).ok()?;
     Some(text.trim_end().to_string())
@@ -1763,7 +1815,7 @@ mod tests {
     #[test]
     fn a_build_is_never_paused_more_than_20_minutes_then_new_builds_wait_instead() {
         let mut q = Queue::default();
-        running(&mut q, 4, 11, 0);
+        running(&mut q, 2, 11, 0);
         let min = 60_000;
         assert_eq!(
             q.pressure(min, true, false, &[]),
@@ -1796,7 +1848,7 @@ mod tests {
         );
         // a paused build is idle on purpose: never taken for a hung one
         let mut p = Queue::default();
-        running(&mut p, 4, 12, 0);
+        running(&mut p, 2, 12, 0);
         p.pressure(0, true, false, &[]);
         for m in 0..120 {
             assert_eq!(stall(&mut p, m * min, Some(0.0), Some(false)), None);
@@ -1889,6 +1941,7 @@ mod tests {
         };
         // a build paused outside the queue joins it (its daemon is queued now): resumed
         let mut q = Queue::default();
+        running(&mut q, 2, 10, 0); // a release build runs, so the outside one may be paused
         let outside = [(20, "ide".to_string(), true)];
         assert_eq!(
             q.pressure(10 * s, true, false, &outside),
@@ -1902,7 +1955,7 @@ mod tests {
         assert_eq!(left_paused(&q.paused_pids(), &stopped_with(&[20])), [20]);
         // a paused build that leaves (its connection closed, or it was killed): resumed
         let mut q = Queue::default();
-        let id = running(&mut q, 4, 11, 0);
+        let id = running(&mut q, 2, 11, 0);
         q.pressure(10 * s, true, false, &[]);
         assert_eq!(
             left_paused(&q.paused_pids(), &stopped_with(&[11])),
@@ -1915,8 +1968,8 @@ mod tests {
     #[test]
     fn a_pid_of_0_or_1_is_never_paused() {
         let mut q = Queue::default();
-        running(&mut q, 4, 0, 0);
-        running(&mut q, 4, 1, 1);
+        running(&mut q, 2, 0, 0);
+        running(&mut q, 2, 1, 1);
         assert!(
             q.pressure(
                 10_000,
@@ -1939,11 +1992,11 @@ mod tests {
     #[test]
     fn a_build_resumed_at_the_cap_is_not_paused_again_but_another_can_be() {
         let mut q = Queue::default();
-        running(&mut q, 4, 11, 0);
+        running(&mut q, 2, 11, 0);
         let min = 60_000;
         q.pressure(min, true, false, &[]);
         q.pressure(min + PAUSE_MAX_MS, true, false, &[]); // capped: resumed, held
-        running(&mut q, 4, 12, 2 * min); // started before the pause, swelling now
+        running(&mut q, 2, 12, 2 * min); // started before the pause, swelling now
         assert_eq!(
             q.pressure(min + PAUSE_MAX_MS + PAUSE_GAP_MS, true, false, &[]),
             [PauseAct::Pause(12, "p12".into())],
@@ -1954,21 +2007,17 @@ mod tests {
     #[test]
     fn a_hold_never_stops_the_queue_for_good() {
         let min = 60_000;
-        // held, and nothing runs: the start-anyway rule still applies after 20 minutes
+        // held, a build running: the next waits; it ends: the next starts at once
         let mut q = Queue {
             hold: true,
             ..Default::default()
         };
-        q.join(4, 30, "n|lintDebug", "n", 0, None);
-        assert!(
-            q.dispatch(19 * min, &Budget::plenty()).is_empty(),
-            "held: waits"
-        );
-        assert_eq!(
-            q.dispatch(20 * min, &Budget::plenty()).len(),
-            1,
-            "waited 20 min: starts"
-        );
+        let a = q.join(4, 30, "a|lintDebug", "a", 0, None);
+        q.dispatch(0, &Budget::plenty());
+        q.join(4, 31, "b|lintDebug", "b", 1, None);
+        assert!(q.dispatch(min, &Budget::plenty()).is_empty(), "held: the 2nd waits");
+        q.leave(a, 2 * min);
+        assert_eq!(q.dispatch(2 * min, &Budget::plenty()).len(), 1, "nothing runs: it starts");
         // the hold ends only after memory has been normal for a while (one better reading is no
         // room: the 20-minute cap would mean nothing)
         let mut q = Queue {
@@ -1980,10 +2029,7 @@ mod tests {
         q.pressure(min + 60_000, true, false, &[]);
         q.pressure(2 * min, false, true, &[]);
         q.pressure(2 * min + HOLD_CLEAR_MS - 1, false, true, &[]);
-        assert!(
-            q.hold,
-            "the risk came back in between: the clock started over"
-        );
+        assert!(q.hold, "the risk came back in between: the clock started over");
         q.pressure(2 * min + HOLD_CLEAR_MS, false, true, &[]);
         assert!(!q.hold, "normal for 2 minutes");
     }
@@ -2016,7 +2062,7 @@ mod tests {
     #[test]
     fn a_resumed_build_is_not_taken_for_a_hung_one_and_its_pause_is_not_run_time() {
         let mut q = Queue::default();
-        let id = running(&mut q, 4, 11, 0); // estimate 5 min
+        let id = running(&mut q, 2, 11, 0); // estimate 5 min
         let min = 60_000;
         assert_eq!(
             stall(&mut q, 0, Some(80.0), None),
@@ -2122,7 +2168,7 @@ mod tests {
     #[test]
     fn a_pause_lasts_at_least_half_a_minute() {
         let mut q = Queue::default();
-        running(&mut q, 4, 11, 0);
+        running(&mut q, 2, 11, 0);
         let s = 1000;
         q.pressure(10 * s, true, false, &[]);
         assert!(
@@ -2138,7 +2184,7 @@ mod tests {
     #[test]
     fn a_build_that_ends_while_paused_records_its_run_time_only() {
         let mut q = Queue::default();
-        let id = running(&mut q, 4, 11, 0);
+        let id = running(&mut q, 2, 11, 0);
         let min = 60_000;
         q.pressure(4 * min, true, false, &[]);
         q.leave(id, 14 * min); // killed while paused, 10 min into its pause
@@ -2173,7 +2219,7 @@ mod tests {
     #[test]
     fn a_build_whose_pause_would_stop_nothing_is_never_marked_paused() {
         let mut q = Queue::default();
-        running(&mut q, 4, 11, 0); // its daemon just ended, or a --no-daemon client
+        running(&mut q, 2, 11, 0); // its daemon just ended, or a --no-daemon client
         running(&mut q, 2, 12, 1);
         let acts = q.pressure_with(10_000, true, false, &[], &|pid| pid == 12);
         assert_eq!(
@@ -2195,11 +2241,11 @@ mod tests {
     fn a_hung_build_and_its_daemon_s_next_build_are_paused_once_and_shown() {
         let mut q = Queue::default();
         let s = 1000;
-        running(&mut q, 4, 11, 0);
+        running(&mut q, 2, 11, 0);
         // it hangs; the same daemon's next build joins and takes its place
         let e = q.running.remove(0);
         q.stalled.push(e);
-        running(&mut q, 4, 11, 5 * s);
+        running(&mut q, 2, 11, 5 * s);
         assert_eq!(
             q.pressure(10 * s, true, false, &[]),
             [PauseAct::Pause(11, "p11".into())]
@@ -2210,14 +2256,15 @@ mod tests {
         );
         // a paused hung build is shown as paused, and the plan says the next ones wait for it
         let mut p = Queue::default();
-        running(&mut p, 4, 21, 0);
+        running(&mut p, 2, 21, 0);
         let e = p.running.remove(0);
         p.stalled.push(e);
         p.pressure(10 * s, true, false, &[]);
         p.join(4, 30, "n|lintDebug", "n", 11 * s, None);
-        assert!(
-            p.dispatch(12 * s, &Budget::plenty()).is_empty(),
-            "nothing new while it is paused"
+        assert_eq!(
+            p.dispatch(12 * s, &Budget::plenty()).len(),
+            1,
+            "a paused hung build is not running: one build runs (owner rule)"
         );
         let plan = p.plan(12 * s, &tight());
         assert!(
@@ -2230,14 +2277,14 @@ mod tests {
     #[test]
     fn a_running_build_s_end_moves_back_by_its_pause() {
         let mut q = Queue::default();
-        running(&mut q, 4, 11, 0); // estimate 5 min: ends at 5 min
+        running(&mut q, 2, 11, 0); // a release build: estimate 10 min
         let min = 60_000;
         q.pressure(min, true, false, &[]);
         let e = &q.running[0];
-        assert_eq!(end_of(e, min), 5 * min, "paused 0 s so far: its estimate");
+        assert_eq!(end_of(e, min), 10 * min, "paused 0 s so far: its estimate");
         assert_eq!(
             end_of(e, 4 * min),
-            8 * min,
+            13 * min,
             "paused 3 min: ends 3 min later"
         );
     }
@@ -2245,6 +2292,7 @@ mod tests {
     #[test]
     fn an_outside_build_s_pause_holds_new_builds_and_the_plan_says_why() {
         let mut q = Queue::default();
+        running(&mut q, 2, 10, 0); // a release build runs: an outside one may be paused
         q.pressure(10_000, true, false, &[(20, "ide".into(), true)]);
         q.join(4, 30, "n|lintDebug", "n", 11_000, None);
         assert!(q.dispatch(12_000, &Budget::plenty()).is_empty());
@@ -2256,33 +2304,47 @@ mod tests {
         );
         // a paused, then resumed build's line counts its pause
         let mut p = Queue::default();
-        running(&mut p, 4, 11, 0); // 5 min
+        running(&mut p, 2, 11, 0); // 10 min (release)
         p.pressure(60_000, true, false, &[]);
         p.pressure(60_000 + 4 * 60_000, false, true, &[]); // resumed after 4 min
         let line = &p.plan(6 * 60_000, &tight())[0];
-        assert!(
-            line.contains(&format!("ends ~{}", clock(9 * 60_000))),
-            "{line}"
-        );
+        assert!(line.contains(&format!("ends ~{}", clock(14 * 60_000))), "{line}");
     }
 
     #[test]
-    fn with_nothing_running_and_no_room_the_plan_says_when_there_is_room() {
+    fn asked_to_run_the_next_build_starts_at_once_whatever_the_gates() {
         let mut q = Queue::default();
-        q.join(4, 30, "n|lintDebug", "n", 0, None);
-        let low = Budget {
-            avail_mb: 0.0,
-            room: Err("memory 25% free (needs 30%)".into()),
-            space_ok: true,
-        };
-        q.dispatch(1, &low);
-        let plan = q.plan(1, &low);
-        assert!(
-            plan.iter().any(
-                |l| l.starts_with("Next 1: n · starts ~") && l.contains("(when there is room)")
-            ),
-            "{plan:?}"
+        q.join(2, 1, "app|assembleRelease", "release", 0, None);
+        q.dispatch(0, &tight());
+        q.join(4, 2, "b|lintDebug", "lint", 1_000, None);
+        q.join(4, 3, "c|testDebugUnitTest", "test", 2_000, None);
+        assert!(q.dispatch(3_000, &tight()).is_empty(), "beside the release build: waits");
+        assert_eq!(q.start_next(4_000).as_deref(), Some("lint"), "asked: the first in line goes");
+        assert_eq!(q.running.len(), 2);
+        assert_eq!(q.start_next(5_000).as_deref(), Some("test"));
+        assert_eq!(q.start_next(6_000), None, "nothing waits");
+    }
+
+    #[test]
+    fn unless_a_release_build_runs_the_last_running_build_is_never_paused() {
+        let s = 1000;
+        // (c) two builds, no release: one is paused, the last one keeps running
+        let mut q = Queue::default();
+        running(&mut q, 4, 11, 0);
+        running(&mut q, 4, 12, s);
+        assert_eq!(q.pressure(10 * s, true, false, &[]), [PauseAct::Pause(12, "p12".into())]);
+        assert!(q.pressure(40 * s, true, false, &[]).is_empty(), "p11 is the last: it runs");
+        // all paused (it left the queue's count some other way): one is resumed at once
+        q.running[0].paused_at = Some(41 * s);
+        assert_eq!(
+            q.pressure(42 * s, true, false, &[]),
+            [PauseAct::Resume(12, "p12".into())],
+            "the oldest paused, at once, even at the hang line"
         );
+        // a release build running: everything may be paused near a hang
+        let mut r = Queue::default();
+        running(&mut r, 2, 21, 0);
+        assert_eq!(r.pressure(10 * s, true, false, &[]), [PauseAct::Pause(21, "p21".into())]);
     }
 
     #[test]
@@ -2393,43 +2455,38 @@ mod tests {
     }
 
     #[test]
-    fn the_gate_holds_a_free_slot_while_the_mac_is_short_and_gives_up_after_20_minutes() {
+    fn with_nothing_running_one_build_always_starts_beside_a_release_build_others_wait() {
+        // owner, 19 Nov: "we should allow at least one if there is no release build"
         let low = || Budget {
             avail_mb: 0.0,
-            room: Err("memory 25% free (needs 30%)".to_string()),
-            space_ok: true,
+            room: Err("disk 16 GB free (needs 20 GB)".to_string()),
+            space_ok: false,
         };
+        // (a) disk under 20 GB, nothing running, one waiting: it starts at once
+        let mut q = Queue::default();
+        q.join(4, 1, "app|testDebugUnitTest", "test", 0, None);
+        assert_eq!(first(q.dispatch(1_000, &low())), Some(1), "nothing runs: it starts");
+        // also when held after a memory pause
+        let mut q = Queue {
+            hold: true,
+            ..Default::default()
+        };
+        q.join(4, 1, "app|lintDebug", "lint", 0, None);
+        assert_eq!(first(q.dispatch(1_000, &low())), Some(1), "held, but nothing runs");
+        // (b) a release build running and the disk low: the next one waits, and the plan says why
         let mut q = Queue::default();
         q.join(2, 1, "app|assembleRelease", "release", 0, None);
-        assert_eq!(
-            first(q.dispatch(1_000, &low())),
-            None,
-            "no room: the free slot is not handed on"
-        );
+        q.dispatch(0, &low());
+        q.join(4, 2, "app|lintDebug", "lint", 1_000, None);
+        assert_eq!(first(q.dispatch(2_000, &low())), None, "beside it: waits for room");
         assert!(
-            q.plan(1_000, &tight())[0]
-                .starts_with("Waiting for room: memory 25% free (needs 30%) · starts anyway by ~")
+            q.plan(2_000, &low()).iter().any(|l| l == "Waiting for room: disk 16 GB free (needs 20 GB)"),
+            "{:?}",
+            q.plan(2_000, &low())
         );
-        assert_eq!(
-            first(q.dispatch(2_000, &tight())),
-            Some(1),
-            "room again: it starts"
-        );
-        assert!(q.held_for.is_none() && !q.plan(2_000, &tight())[0].starts_with("Waiting"));
-        // a running build is never touched by the gate: the next one only waits
-        q.join(2, 2, "app|bundleRelease", "bundle", 3_000, None);
-        q.leave(1, 4_000);
-        assert_eq!(first(q.dispatch(4_000, &low())), None);
-        assert_eq!(
-            first(q.dispatch(3_000 + GATE_MAX_MS - 1, &low())),
-            None,
-            "19:59 waited: still held"
-        );
-        assert_eq!(
-            first(q.dispatch(3_000 + GATE_MAX_MS, &low())),
-            Some(2),
-            "20 min waited: starts anyway"
-        );
+        // it ends: the next one starts at once, low disk or not
+        q.leave(1, 60_000);
+        assert_eq!(first(q.dispatch(60_000, &low())), Some(2));
     }
 
     #[test]

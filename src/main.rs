@@ -304,6 +304,8 @@ struct App {
     rows: Vec<MenuItem>,
     cmds: Sender<Cmd>,
     wake: MenuItem,
+    /// Starts the next waiting build now, whatever the gates say.
+    run_next: MenuItem,
     net: MenuItem,
     pause: MenuItem,
     resume: MenuItem,
@@ -339,6 +341,13 @@ impl App {
         } else if e.id == *self.net.id() {
             // seconds to a minute of waiting: keep it off the menu and guard threads
             std::thread::spawn(net::fix);
+            return;
+        } else if e.id == *self.run_next.id() {
+            // the queue answers on its socket: off the menu thread
+            std::thread::spawn(|| {
+                let said = queue::ask_run(&guard::slot_dir());
+                guard::notify(&said.unwrap_or_else(|| "no build queue".into()));
+            });
             return;
         } else if e.id == *self.pause.id() {
             Cmd::PauseBuilds(45)
@@ -384,7 +393,7 @@ impl App {
             let _ = menu.append(r);
         }
         let _ = menu.append(&PredefinedMenuItem::separator());
-        for i in [&self.wake, &self.net, &self.pause, &self.resume, &self.log] {
+        for i in [&self.run_next, &self.wake, &self.net, &self.pause, &self.resume, &self.log] {
             let _ = menu.append(i);
         }
         let _ = menu.append(&PredefinedMenuItem::separator());
@@ -440,6 +449,14 @@ fn status() {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        // `mac-guard queue run`: start the next waiting build now
+        Some("queue") if args.get(1).map(String::as_str) == Some("run") => {
+            match queue::ask_run(&guard::slot_dir()) {
+                Some(said) => println!("{said}"),
+                None => println!("mac-guard is not running: no build queue"),
+            }
+            return;
+        }
         Some("queue") => {
             match queue::ask_plan(&guard::slot_dir()) {
                 Some(plan) => println!("{plan}"),
@@ -516,6 +533,7 @@ fn main() {
         wake: MenuItem::new("Wake frozen apps now", true, None),
         net: MenuItem::new("Fix network (reconnect VPN)", true, None),
         pause: MenuItem::new("Pause busy builds for 45 s", true, None),
+        run_next: MenuItem::new("Start the next waiting build now", true, None),
         resume: MenuItem::new("Resume everything paused", true, None),
         log: MenuItem::new("Open log", true, None),
         quit: MenuItem::new("Quit mac-guard (resumes builds)", true, None),
