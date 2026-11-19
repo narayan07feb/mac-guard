@@ -149,7 +149,7 @@ fn guard_thread(
         let warned = s.disk_warned;
         let queued: Vec<i32> = q
             .lock()
-            .map(|q| q.holder.iter().chain(&q.waiting).map(|e| e.pid).collect())
+            .map(|q| q.running.iter().chain(&q.waiting).map(|e| e.pid).collect())
             .unwrap_or_default();
         let acts = guard::decide(r, &procs, &queued, &guard::folder, &mut s, t);
         if s.disk_warned != warned {

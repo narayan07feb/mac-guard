@@ -1,7 +1,7 @@
 # mac-guard
 
-A menu bar gauge that shows whether the Mac has room, a build slot that runs one heavy Gradle
-build at a time, and a guard that wakes frozen apps. One Rust app, about 15 MB of memory.
+A menu bar gauge that shows whether the Mac has room, a build queue that runs Gradle builds as
+memory allows (pausing one only when the Mac is about to hang), and a guard that wakes frozen apps. One Rust app, about 15 MB of memory.
 
 **The gauge:** a ring that fills with memory use. Green = fine, amber = getting low, red =
 critical. Click it for memory, swap, disk, the builds, the build slot and the Claude sessions.
@@ -19,11 +19,19 @@ waiting moves a build up one class. Estimates are the median of the last five ru
 (`~/.mac-guard/history.tsv`). `mac-guard queue` and the menu show the plan with start and end
 times. Only an IDE sync (no tasks) and small admin tasks (help, tasks, clean) skip the queue. Memory gate: the
 next build takes a free slot only while the Mac has 30% memory, 0.7 GB swap room and 20 GB disk free
-(the plan shows "Waiting for room: ..."); after 20 minutes of waiting it starts anyway. A
-running build is never paused or stopped by it. A hung holder (3 times over its estimate and
-under 10% CPU for 15 minutes, e.g. a test that never ends or a build whose client was stopped while
-its daemon still runs it) gives the slot to the next build; it is not stopped, the log names it and
-the plan lists it as "Stalled: ...". If
+(the plan shows "Waiting for room: ..."); after 20 minutes of waiting it starts anyway. Several
+builds run at once when they fit: each build's peak memory is learned (history.tsv, median of the
+last five; else 7 GB unit tests, 5 GB assemble/bundle, 2 GB lint, 4 GB other), and one more starts
+only while the memory free for builds, less what the running ones may still grow, holds its
+estimate and a 4 GB margin. A smaller build may pass a bigger one only when it does not delay it.
+The plan predicts each start ("starts ~HH:MM (after X ends, frees ~N GB)").
+When memory is critical and not getting better, the queue pauses the lowest-priority, newest build
+(SIGSTOP to its tree; the Kotlin daemon too when it is the only build), one every 30 s, and resumes
+the oldest paused first once memory is normal; "Paused: <build> (memory)" in the plan, each pause
+and resume in the log. A build is never paused more than 20 minutes (then it resumes and new
+builds wait instead) and never killed. A hung build (its gradlew client ended, or 3 times over its
+estimate and idle in 80% of 15 minutes of readings) gives its place on; it is not stopped, the log
+names it and the plan lists it as "Stalled: ...". If
 mac-guard is not running, builds run without the queue. Off switch: `touch ~/.mac-guard/slot-off`.
 
 A socket and not files: Gradle counts every file its build logic reads while configuring (even
@@ -33,11 +41,12 @@ the script only when no Gradle build runs.
 
 Test: `tests/slot-test.sh` runs real Gradle builds of tiny projects against a headless queue
 (`mac-guard serve`) in a throwaway Gradle home: queued configuration, a light build that does
-not wait, a configuration-cache hit, a failed build freeing the slot, priority order, task names and the
-memory gate (with a stand-in memory reading).
+not wait, a configuration-cache hit, a failed build freeing the slot, priority order, task names, the
+memory gate (with a stand-in memory reading: `mem <MB>` in `MAC_GUARD_ROOM_FILE`), one daemon with an
+included build and the configuration cache, and two small builds at once.
 
-Builds are never paused halfway: a paused Gradle build holds locks the running one needs
-(seen live with three release builds), so waiting before the start is the only safe queue.
+Waiting before the start is the normal queue: a paused Gradle build holds locks the others need
+(seen live with three release builds), so the queue pauses one only to keep the Mac from hanging.
 
 **What the guard does on its own (every 3 s):**
 - A Mac app stopped for 20 s (it looks "not responding"): it sends it the continue signal.

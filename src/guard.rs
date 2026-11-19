@@ -1,7 +1,8 @@
 //! The rules: read the Mac, decide what to do, do it. No UI here.
 //!
-//! Builds are never paused on their own: a paused Gradle build holds locks the others need, so
-//! the build slot (gradle/mac-guard-slot.init.gradle) makes heavy builds wait before they start.
+//! Builds wait before they start in the build queue (gradle/mac-guard-slot.init.gradle), since a
+//! paused Gradle build holds locks the others need. Only when the Mac is about to hang does the
+//! queue pause a running build for a while (queue.rs, "Pausing"); this guard never does on its own.
 //! The guard wakes Mac apps left stopped, warns when memory or disk run low, and pauses builds
 //! only when asked from the menu. Nothing is ever killed; protected processes are never touched.
 
