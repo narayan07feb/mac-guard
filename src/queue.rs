@@ -454,6 +454,14 @@ impl Queue {
             idle_since: None,
             lock_idle: None,
         };
+        // the guard may have seen this daemon first, busy starting up, and taken it for a build
+        // outside the queue: this JOIN is that build, so it queues like any other (20 Nov: such
+        // JOINs shared the outside entry and every feature-v2 build skipped the queue)
+        if pid > 0
+            && let Some(i) = self.running.iter().position(|h| h.pid == pid && h.outside)
+        {
+            self.running.remove(i);
+        }
         // a running build's own daemon: the same build, or its next one; never behind itself
         if pid > 0 && self.running.iter().any(|h| h.pid == pid) {
             if let Some(s) = &mut e.stream {
@@ -485,7 +493,10 @@ impl Queue {
                 .left
                 .iter()
                 .any(|(p, t)| p == pid && now.saturating_sub(*t) < LEFT_GRACE_MS);
-            if known || just_left || *pid <= 1 {
+            // a new daemon sits in ~/.gradle/daemon/<version> until its first build: it is starting,
+            // and its folder is no build's name ('9.8.1' on 19 Nov)
+            let starting = !name.is_empty() && name.chars().all(|c| c.is_ascii_digit() || c == '.');
+            if known || just_left || starting || *pid <= 1 {
                 continue;
             }
             let id = self.join(
@@ -2562,6 +2573,31 @@ mod tests {
         assert_eq!(q.running.len(), 1, "pid 50 left the queue a moment ago");
         q.take_outside(4 * min + LEFT_GRACE_MS, &[(50, "ide".into())]);
         assert_eq!(q.running.len(), 2, "busy again later: a new outside build");
+    }
+
+    #[test]
+    fn a_daemon_taken_for_an_outside_build_queues_when_its_join_comes() {
+        let mut q = Queue::default();
+        running(&mut q, 4, 10, 0);
+        q.take_outside(1_000, &[(50, "wt".into())]); // busy starting up, before its JOIN
+        assert_eq!(q.running.len(), 2);
+        q.join(
+            4,
+            50,
+            "wt|testDebugUnitTest",
+            "wt: testDebugUnitTest",
+            2_000,
+            None,
+        );
+        assert!(
+            q.sharers.is_empty(),
+            "not let through as part of the outside entry"
+        );
+        assert_eq!(q.running.len(), 1, "the outside entry is gone");
+        assert_eq!(q.waiting.len(), 1, "it waits its turn like any build");
+        // a daemon still in its version folder is starting up: not an outside build
+        q.take_outside(3_000, &[(60, "9.8.1".into())]);
+        assert!(q.running.iter().all(|e| e.pid != 60));
     }
 
     #[test]
