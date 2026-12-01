@@ -1449,11 +1449,11 @@ pub fn resume_left(dir: &Path) {
     let _ = std::fs::remove_file(paused_file(dir));
 }
 
-/// Memory is near the hang line and not getting better: memory critical, and free memory and swap
-/// room no higher than half a minute ago.
+/// Memory is near the hang line and not getting better: memory critical (or swap room under
+/// LAST_RESORT_SWAP_MB, owner 1 Dec), and free memory and swap room no higher than half a minute ago.
 pub fn hang_risk(now: &crate::guard::Reading, before: Option<&crate::guard::Reading>) -> bool {
     use crate::guard::Level;
-    now.level() == Level::Critical
+    (now.level() == Level::Critical || now.swap_free_mb < crate::guard::LAST_RESORT_SWAP_MB)
         // a single reading is no trend (at start, or after a gap): wait for the next one
         && before.is_some_and(|b| {
             now.free_pct <= b.free_pct && now.swap_free_mb <= b.swap_free_mb + 100.0
@@ -2718,6 +2718,18 @@ mod tests {
         assert!(
             hang_risk(&r(30, 600.0), Some(&r(30, 650.0))),
             "swap room under 700 MB, falling"
+        );
+        assert!(
+            hang_risk(&r(30, 1000.0), Some(&r(30, 1050.0))),
+            "last resort: swap room under 1 GB, falling, though memory is not critical"
+        );
+        assert!(
+            !hang_risk(&r(30, 1024.0), Some(&r(30, 1024.0))),
+            "1 GB room: not yet"
+        );
+        assert!(
+            !hang_risk(&r(30, 1000.0), None),
+            "one reading under 1 GB is no trend"
         );
         assert!(room_again(&r(40, 5000.0)) && !room_again(&r(15, 5000.0)));
     }

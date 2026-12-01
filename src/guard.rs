@@ -21,6 +21,13 @@ pub const NOTIFY_EVERY_S: f64 = 300.0;
 /// Low disk stays low for hours: warn again only after an hour, or when 1 GB more is gone.
 pub const DISK_WARN_EVERY_S: f64 = 3600.0;
 pub const DISK_WARN_DROP_GB: f64 = 1.0;
+/// Last resort before a freeze (owner, 1 Dec): under this much swap room the queue pauses builds
+/// even before memory reads critical (queue::hang_risk), after the Ollama model is unloaded.
+pub const LAST_RESORT_SWAP_MB: f64 = 1024.0;
+/// Ollama's model runner: unloaded (`ollama stop`, never a signal) at Warn; the next call reloads it.
+pub const MODEL_RUNNER: &str = "llama-server";
+/// Unload the model at most this often: another tool may load it again meanwhile.
+pub const UNLOAD_EVERY_S: f64 = 300.0;
 /// A Mac app stopped this long (not by the guard) is woken: apps should never stay stopped.
 pub const WAKE_AFTER_S: f64 = 20.0;
 
@@ -111,6 +118,8 @@ pub struct State {
 pub enum Act {
     Notify(&'static str, String),
     Wake(i32, String),
+    /// Unload the Ollama model (frees ~4-5 GB, loses no work).
+    Unload(String),
 }
 
 /// The actions for this moment. Forgets paused builds that ended. `queued` are the build
@@ -181,6 +190,23 @@ pub fn decide(
                 ),
             ));
         }
+    }
+    if r.level() >= Level::Warn && procs.iter().any(|p| p.command.contains(MODEL_RUNNER)) {
+        acts.push(Act::Unload(format!(
+            "memory {:?}: {}% free, swap room {} MB",
+            r.level(),
+            r.free_pct,
+            r.swap_free_mb as u64
+        )));
+    }
+    if r.swap_free_mb < LAST_RESORT_SWAP_MB {
+        acts.push(Act::Notify(
+            "swap",
+            format!(
+                "Swap almost full: {} MB room left. Unloading Ollama, pausing builds (never killed).",
+                r.swap_free_mb as u64
+            ),
+        ));
     }
     let again = s.disk_warned.is_none_or(|(at, gb)| {
         now - at >= DISK_WARN_EVERY_S || gb - r.disk_free_gb >= DISK_WARN_DROP_GB
@@ -451,6 +477,12 @@ pub fn apply(acts: &[Act], procs: &[Proc], s: &mut State, now: f64) {
                 log(&format!("woke {pid}: {why}"));
                 notify(&format!("Woke a frozen app: {why}"));
             }
+            Act::Unload(why) => {
+                if now - s.notified.get("unload").copied().unwrap_or(f64::MIN) >= UNLOAD_EVERY_S {
+                    s.notified.insert("unload", now);
+                    unload_models(why);
+                }
+            }
             Act::Notify(topic, text) => {
                 if now - s.notified.get(topic).copied().unwrap_or(f64::MIN) >= NOTIFY_EVERY_S {
                     s.notified.insert(topic, now);
@@ -461,6 +493,41 @@ pub fn apply(acts: &[Act], procs: &[Proc], s: &mut State, now: f64) {
         }
     }
     save_paused(s);
+}
+
+/// launchd gives the guard no Homebrew PATH: the absolute path first.
+fn ollama() -> &'static str {
+    ["/opt/homebrew/bin/ollama", "/usr/local/bin/ollama"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+        .unwrap_or("ollama")
+}
+
+/// The model names in `ollama ps` output (first column, after the header).
+pub fn loaded_models(ps: &str) -> Vec<String> {
+    ps.lines()
+        .skip(1)
+        .filter_map(|l| l.split_whitespace().next().map(String::from))
+        .collect()
+}
+
+/// `ollama stop` for each loaded model; each one goes to the log and the memory log.
+fn unload_models(why: &str) {
+    let Ok(out) = Command::new(ollama()).arg("ps").output() else {
+        return log("ollama ps failed: model not unloaded");
+    };
+    for m in loaded_models(&String::from_utf8_lossy(&out.stdout)) {
+        let ok = Command::new(ollama())
+            .args(["stop", &m])
+            .status()
+            .is_ok_and(|s| s.success());
+        let text = format!(
+            "{} Ollama model {m} ({why})",
+            if ok { "unloaded" } else { "could not unload" }
+        );
+        log(&text);
+        crate::memlog::note(&text);
+    }
 }
 
 /// The build slot's folder, shared with the Gradle init script (`MAC_GUARD_DIR` overrides it).
@@ -528,7 +595,7 @@ mod tests {
 
     const CRIT: Reading = Reading {
         free_pct: 8,
-        swap_free_mb: 400.0,
+        swap_free_mb: 4000.0, // critical by free memory; swap room under 1 GB adds its own notice
         disk_free_gb: 50.0,
     };
     const OK: Reading = Reading {
@@ -558,6 +625,7 @@ mod tests {
             .map(|a| match a {
                 Act::Notify(t, _) => format!("notify {t}"),
                 Act::Wake(p, _) => format!("wake {p}"),
+                Act::Unload(_) => "unload".into(),
             })
             .collect()
     }
@@ -849,6 +917,58 @@ mod tests {
             decide(OK, &[once], &[], &none, &mut s, WAKE_AFTER_S).is_empty(),
             "stopped again just now"
         );
+    }
+
+    #[test]
+    fn the_ollama_model_is_unloaded_from_warn_when_it_runs() {
+        let mut runner = daemon(50, 0.0);
+        runner.command =
+            "/opt/homebrew/Cellar/ollama/0.33.3/libexec/lib/ollama/llama-server --model x".into();
+        let at = |free_pct, swap_free_mb| Reading {
+            free_pct,
+            swap_free_mb,
+            disk_free_gb: 50.0,
+        };
+        let run =
+            |r, procs: &[Proc]| kinds(&decide(r, procs, &[], &none, &mut State::default(), 0.0));
+        let one = std::slice::from_ref(&runner);
+        assert_eq!(run(at(18, 9000.0), one), ["unload"], "warn by free memory");
+        assert_eq!(run(at(40, 1200.0), one), ["unload"], "warn by swap room");
+        assert_eq!(run(at(8, 9000.0), one), ["unload"], "critical");
+        assert!(run(at(21, 9000.0), one).is_empty(), "ok: the model stays");
+        assert!(run(at(18, 9000.0), &[]).is_empty(), "no model loaded");
+    }
+
+    #[test]
+    fn under_1_gb_swap_room_it_says_so_and_unloads_first() {
+        let mut runner = daemon(50, 0.0);
+        runner.command = "llama-server --model x".into();
+        let r = |swap_free_mb| Reading {
+            free_pct: 40,
+            swap_free_mb,
+            disk_free_gb: 50.0,
+        };
+        let acts = |mb| {
+            kinds(&decide(
+                r(mb),
+                std::slice::from_ref(&runner),
+                &[],
+                &none,
+                &mut State::default(),
+                0.0,
+            ))
+        };
+        assert_eq!(acts(1023.0), ["unload", "notify swap"]);
+        assert_eq!(acts(1024.0), ["unload"], "1 GB room: warn only");
+    }
+
+    #[test]
+    fn loaded_models_are_read_from_ollama_ps() {
+        let ps = "NAME         ID              SIZE      PROCESSOR    CONTEXT    UNTIL\n\
+                  gemma3:4b    a2af6cc3eb7f    3.6 GB    100% GPU     4096       9 minutes from now\n";
+        assert_eq!(loaded_models(ps), ["gemma3:4b"]);
+        assert!(loaded_models("NAME ID SIZE\n").is_empty());
+        assert!(loaded_models("").is_empty());
     }
 
     #[test]

@@ -62,7 +62,7 @@ Waiting before the start is the normal queue: a paused Gradle build holds locks 
 - Swap is read as swap room: free space in the swap files plus free disk above 10 GB. macOS adds
   swap files as needed, so the files alone read near 0 on a healthy Mac (0 right after a boot).
 
-- Disk under 20 GB free: auto clean (at most once in 6 hours; under 8 GB, every 30 minutes at most), through the safe clean path.
+- Disk under 30 GB free (swap grows on this disk): auto clean (at most once in 6 hours; under 8 GB, every 30 minutes at most), through the safe clean path.
   Only this list: `~/.gradle/caches/build-cache-1`, old `caches/transforms-*`, caches of Gradle
   versions no repo's wrapper and no running Gradle uses, `build/` folders of the ForgeByte game
   repos and ci-local temp copies (a `build/` or copy changed in the last 2 hours is skipped).
@@ -72,6 +72,13 @@ Waiting before the start is the normal queue: a paused Gradle build holds locks 
 
 - Gradle and Kotlin daemons and workers run at nice 10 (lower priority), so prompts, editors and the UI
   win the CPU while a build runs. Builds are never paused or killed for it.
+
+- Memory amber or red while an Ollama model is loaded (`llama-server`, a local model):
+  `ollama stop <model>` for each model `ollama ps` lists, at most once in 5 minutes. It frees 4-5 GB
+  and loses no work: the next call loads it again (a call running at that moment may fail). Each
+  unload goes to the log and to `mem.tsv` as a `note` line.
+- Last resort, swap room under 1 GB: a notification, the Ollama model unloaded (above), and the
+  queue's memory pause (two readings, 20 minutes at most) starts even when free memory is not yet critical.
 
 It never kills a process. Never touched: system processes (WindowServer, launchd, loginwindow).
 

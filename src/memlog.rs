@@ -121,22 +121,34 @@ pub fn line(r: &Reading, procs: &[Proc], stamp: &str) -> String {
     )
 }
 
+/// An action the guard took for memory, as its own line (`<time>\tnote\t<text>`).
+pub fn note(text: &str) {
+    append(&format!("{}\tnote\t{text}", stamp()));
+}
+
+fn stamp() -> String {
+    Command::new("date")
+        .arg("+%F %T")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
 pub fn write(r: &Reading, procs: &[Proc]) {
+    append(&line(r, procs, &stamp()));
+}
+
+fn append(text: &str) {
     let p = path();
     if std::fs::metadata(&p).is_ok_and(|m| m.len() > MAX_BYTES) {
         let _ = std::fs::rename(&p, p.with_extension("tsv.1"));
     }
-    let stamp = Command::new("date")
-        .arg("+%F %T")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&p)
     {
-        let _ = writeln!(f, "{}", line(r, procs, &stamp));
+        let _ = writeln!(f, "{text}");
     }
 }
 

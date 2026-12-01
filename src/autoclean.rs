@@ -1,5 +1,5 @@
 //! Auto clean (owner 2026-11-15, extended 19 Nov: "these all things should be done by mac-guard
-//! by own"): when the disk has under 25 GB free (at most once in 6 hours, every 30 minutes under
+//! by own"): when the disk has under 30 GB free (owner 1 Dec; swap grows on this disk) (at most once in 6 hours, every 30 minutes under
 //! 8 GB), and once a week anyway, it deletes rebuildable things through the safe clean path
 //! (`clean::run`: the build queue at high priority, at most 10 minutes, then no busy Gradle daemon).
 //!
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
-pub const DISK_GB: f64 = 25.0;
+pub const DISK_GB: f64 = 30.0;
 pub const EVERY_S: u64 = 6 * 3600;
 /// Once a week even with room: old caches and idle projects add up.
 pub const WEEK_S: u64 = 7 * 86400;
@@ -335,7 +335,9 @@ pub fn start() {
         .map(|exe| Command::new(exe).arg("autoclean").process_group(0).spawn())
     {
         Ok(Ok(mut child)) => {
-            crate::guard::log("auto clean started (disk under 25 GB free, or the weekly run)");
+            crate::guard::log(&format!(
+                "auto clean started (disk under {DISK_GB} GB free, or the weekly run)"
+            ));
             std::thread::spawn(move || child.wait()); // reap it when it ends
         }
         _ => crate::guard::log("auto clean could not start"),
@@ -454,10 +456,10 @@ mod tests {
 
     #[test]
     fn it_runs_on_low_disk_every_6_hours_or_every_30_minutes_under_8_gb() {
-        assert!(due(24.0, 100_000, None));
+        assert!(due(29.0, 100_000, None), "under 30 GB: clean");
         assert!(
-            !due(25.0, 100_000, Some(100_000 - 3600)),
-            "25 GB free: not low"
+            !due(30.0, 100_000, Some(100_000 - 3600)),
+            "30 GB free: not low"
         );
         assert!(
             due(80.0, WEEK_S + 1, Some(1)),
