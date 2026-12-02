@@ -298,7 +298,7 @@ fn row_ops(old: &[String], new: &[String]) -> Vec<RowOp> {
 struct App {
     tray: Option<TrayIcon>,
     shown: Option<Snapshot>,
-    /// The menu, made once: macOS closes an open menu when it is replaced (19 Nov: it hid after
+    /// The menu, made once: macOS closes an open menu when it is replaced (it hid after
     /// a second), so its status rows change in place.
     menu: Option<Menu>,
     rows: Vec<MenuItem>,

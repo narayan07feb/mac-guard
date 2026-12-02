@@ -34,8 +34,8 @@
 //!
 //! Builds outside the queue: a busy Gradle daemon the queue does not know (an IDE sync, a build started before the
 //! init script) joins the queue as a running build "<folder> (outside the queue)": it counts in
-//! the memory budget, so queued builds wait for it. It is never stopped for being outside (19 Nov
-//! 20:19: a stopped daemon held the shared ~/.gradle locks and every other build waited 13
+//! the memory budget, so queued builds wait for it. It is never stopped for being outside (
+//! a stopped daemon held the shared ~/.gradle locks and every other build waited 13
 //! minutes). It ends when its daemon has been idle 1 minute.
 //!
 //! Lock wait: when a build is paused for memory and a running build uses no CPU for 1 minute, the
@@ -44,14 +44,14 @@
 //!
 //! Stalled holder: a build gives the slot back when its connection closes, but a build that hangs
 //! (a test that never ends, a build whose client was stopped while its daemon still runs it) keeps
-//! it open for hours (18 Nov: 3 h; 19 Nov: 9 h). It moves to the stalled list, and the next build
+//! it open for hours (3 to 9 h). It moves to the stalled list, and the next build
 //! takes the slot, when the `gradlew` client that started it has ended (the daemon may live on with
 //! the connection open), or when it is 3 times over its estimate and at least 80 % of its CPU
 //! readings in the last 15 minutes were under 10 % (a shared daemon has short spikes). It is never
 //! stopped; when it ends at last, its connection closes as usual.
 //!
 //! One daemon runs one build at a time: a JOIN from the holder's own pid is the same build (a
-//! second copy of the init script's class, 19 Nov) or the daemon's next build, so it shares the
+//! second copy of the init script's class) or the daemon's next build, so it shares the
 //! slot at once instead of waiting behind itself.
 
 use std::collections::HashMap;
@@ -377,11 +377,11 @@ impl Queue {
         let mut q = Queue::default();
         if let Ok(text) = std::fs::read_to_string(&file) {
             for l in text.lines() {
-                // key, seconds, time, and (since 19 Nov) peak MB
+                // key, seconds, time, and peak MB
                 let f: Vec<&str> = l.split('\t').collect();
                 if let (Some(k), Some(s)) = (f.first(), f.get(1).and_then(|s| s.parse().ok())) {
                     q.history.entry(k.to_string()).or_default().push(s);
-                    // no peak (an empty column, or 0 from 19 Nov's first runs) says nothing
+                    // no peak (an empty column, or 0 from early runs) says nothing
                     if let Some(m) = f
                         .get(3)
                         .and_then(|m| m.parse().ok())
@@ -453,7 +453,7 @@ impl Queue {
             lock_idle: None,
         };
         // the guard may have seen this daemon first, busy starting up, and taken it for a build
-        // outside the queue: this JOIN is that build, so it queues like any other (20 Nov: such
+        // outside the queue: this JOIN is that build, so it queues like any other (once such
         // JOINs shared the outside entry and every build of one project skipped the queue)
         if pid > 0
             && let Some(i) = self.running.iter().position(|h| h.pid == pid && h.outside)
@@ -491,7 +491,7 @@ impl Queue {
                 .iter()
                 .any(|(p, t)| p == pid && now.saturating_sub(*t) < LEFT_GRACE_MS);
             // a new daemon sits in ~/.gradle/daemon/<version> until its first build: it is starting,
-            // and its folder is no build's name ('9.8.1' on 19 Nov)
+            // and its folder is no build's name (such as '9.8.1')
             let starting = !name.is_empty() && name.chars().all(|c| c.is_ascii_digit() || c == '.');
             if known || just_left || starting || *pid <= 1 {
                 continue;
@@ -504,7 +504,7 @@ impl Queue {
                 now,
                 None,
             );
-            // never stopped for being outside (19 Nov 20:19: a stopped daemon held ~/.gradle
+            // never stopped for being outside (a stopped daemon held ~/.gradle
             // locks and every build waited 13 min): it runs, and counts in the memory budget
             if let Some(i) = self.waiting.iter().position(|e| e.id == id) {
                 let mut e = self.waiting.remove(i);
@@ -525,7 +525,7 @@ impl Queue {
         acts
     }
 
-    /// A paused build may hold a lock the running ones need (19 Nov 20:19: a stopped daemon held
+    /// A paused build may hold a lock the running ones need (a stopped daemon held
     /// the shared ~/.gradle locks and every build waited 13 min). When something is paused and a
     /// running build has used no CPU for LOCK_WAIT_MS since then, every paused build is resumed at
     /// once, and no running build is paused again (capped) until memory has been normal for a
@@ -2537,7 +2537,7 @@ mod tests {
 
     #[test]
     fn a_build_outside_the_queue_runs_counts_in_the_budget_and_is_never_stopped_for_it() {
-        // 19 Nov 20:19: a daemon stopped for being outside held the ~/.gradle locks: deadlock
+        // a daemon stopped for being outside held the ~/.gradle locks: deadlock
         let min = 60_000;
         let mut q = Queue::default();
         let a = running(&mut q, 2, 10, 0);
@@ -2899,7 +2899,7 @@ mod tests {
 
     #[test]
     fn a_long_lived_daemon_with_short_cpu_spikes_gives_the_slot_on() {
-        // 19 Nov: a Gradle daemon hung 9 h at 1-5 % CPU with a short spike every few minutes; one
+        // a Gradle daemon hung 9 h at 1-5 % CPU with a short spike every few minutes; one
         // reading over 10 % restarted the old idle clock, so it never gave the slot on
         let mut q = Queue::default();
         q.join(
@@ -3020,7 +3020,7 @@ mod tests {
 
     #[test]
     fn a_join_from_the_holder_s_own_daemon_shares_its_slot_at_once() {
-        // 19 Nov: a second copy of the init script's class in the same daemon joined again and
+        // a second copy of the init script's class in the same daemon joined again and
         // waited behind its own build, holding a lock its build needed: a deadlock for 9 h
         let mut q = Queue::default();
         let held = q.join(

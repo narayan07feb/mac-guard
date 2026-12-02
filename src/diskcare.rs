@@ -339,7 +339,7 @@ pub fn tool_cleans(home: &Path) -> Vec<ToolClean> {
 }
 
 /// Whether a tool clean must wait: `uv cache prune` needs the cache to itself, and a running uv
-/// (another tool) holds it (19 Nov: it waited 3 minutes, then failed).
+/// (another tool) holds it (it waited 3 minutes, then failed).
 fn in_use(t: &ToolClean) -> bool {
     t.name.starts_with("uv ")
         && crate::guard::processes().iter().any(|p| {

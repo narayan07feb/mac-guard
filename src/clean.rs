@@ -42,7 +42,7 @@ pub fn run(args: &[String]) -> i32 {
 }
 
 /// Auto clean waits for its turn in the build queue at most this long: a holder that hangs for
-/// hours (19 Nov: 9 h) must not keep a low disk from being cleaned. The quiet-daemon wait after it
+/// hours (9 h) must not keep a low disk from being cleaned. The quiet-daemon wait after it
 /// still keeps a working build's caches safe.
 pub const AUTO_QUEUE_WAIT: Duration = Duration::from_secs(10 * 60);
 

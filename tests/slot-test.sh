@@ -170,7 +170,7 @@ check $r "the heavy build read its settings only after the room came back"
 [ "$(at g2.log SETTINGS)" -lt "$opened" ] && r=ok || r=no
 check $r "the IDE sync did not wait for room"
 
-echo "9. a long-lived daemon, an included build and the configuration cache (19 Nov: 9 h hang)"
+echo "9. a long-lived daemon, an included build and the configuration cache (9 h hang)"
 # A larger project's shape: build-logic is an included build, the configuration cache is on, and one
 # Gradle daemon runs build after build. Each build must end, and leave the slot free.
 mkdir -p "$T/incl/build-logic"

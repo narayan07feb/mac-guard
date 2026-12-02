@@ -50,7 +50,7 @@ memory gate (with a stand-in memory reading: `mem <MB>` in `MAC_GUARD_ROOM_FILE`
 included build and the configuration cache, and two small builds at once.
 
 Waiting before the start is the normal queue: a paused Gradle build holds locks the others need
-(seen live with three release builds), so the queue pauses one only to keep the Mac from hanging.
+(seen with three release builds), so the queue pauses one only to keep the Mac from hanging.
 
 **What the guard does on its own (every 3 s):**
 - A Mac app stopped for 20 s (it looks "not responding"): it sends it the continue signal.

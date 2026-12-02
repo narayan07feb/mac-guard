@@ -39,8 +39,7 @@ import org.gradle.api.logging.Logger
 // One connection per build JVM, held from the first wait to the end of the build. Not in a build
 // service: with the configuration cache Gradle closes the configuration phase's services and makes
 // new ones for the tasks, which freed the slot between the two phases and let builds take turns.
-// Gradle may still load this class twice in one daemon (the settings phase and the task actions,
-// 19 Nov): the second copy has no connection and joins again. mac-guard gives a join from the
+// Gradle may still load this class twice in one daemon (the settings phase and the task actions): the second copy has no connection and joins again. mac-guard gives a join from the
 // holder's own pid its turn at once, so that copy never waits behind its own build (it did, for
 // 9 h, holding the lock its build needed). Not in system properties: the configuration cache
 // records them as inputs and cannot store a socket.
@@ -119,7 +118,7 @@ abstract class MacGuardEnd implements Plugin<Gradle> {
 // The queue class of one task name (its last part): 2 release, 3 device, 4 everything else
 // (unit tests, compile, lint, debug assemble, publish), 9 free (never queued): IDE sync and small
 // admin tasks. Unit tests are queued too: three large unit test runs at ~7 GB each filled a
-// 24 GB Mac while tests were free.
+// 24 GB Mac while tests were not queued.
 class MacGuardKind {
     static final Set<String> FREE = ['help', 'tasks', 'projects', 'properties', 'dependencies',
         'clean', 'wrapper', 'prepareKotlinBuildScriptModel'] as Set
