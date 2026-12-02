@@ -82,7 +82,7 @@ Waiting before the start is the normal queue: a paused Gradle build holds locks 
 
 It never kills a process. Never touched: system processes (WindowServer, launchd, loginwindow).
 
-**Menu:** Wake frozen apps now (continue signal to every process of every app, hung or stopped) · Fix network (VPN: flush DNS, reconnect, restart the VPN app; if still down, a sudo command for the VPN service goes to the clipboard) · Pause busy builds for 45 s · Resume everything paused ·
+**Menu:** Wake frozen apps now (continue signal to every process of every app, hung or stopped) · Pause busy builds for 45 s · Resume everything paused ·
 Open log · Quit (resumes builds first).
 
     ./install.sh            build, install to ~/Applications, start at every login, add the slot

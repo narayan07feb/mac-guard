@@ -8,7 +8,6 @@ mod clean;
 mod diskcare;
 mod guard;
 mod memlog;
-mod net;
 mod queue;
 
 use guard::{Level, Reading, State};
@@ -309,7 +308,6 @@ struct App {
     run_next: MenuItem,
     /// Shows what auto clean would remove now (a dry run, opened in TextEdit).
     dry_run: MenuItem,
-    net: MenuItem,
     pause: MenuItem,
     resume: MenuItem,
     log: MenuItem,
@@ -345,10 +343,6 @@ impl App {
     fn click(&mut self, e: MenuEvent) {
         let cmd = if e.id == *self.wake.id() {
             Cmd::WakeApps
-        } else if e.id == *self.net.id() {
-            // seconds to a minute of waiting: keep it off the menu and guard threads
-            std::thread::spawn(net::fix);
-            return;
         } else if e.id == *self.dry_run.id() {
             std::thread::spawn(|| {
                 let out = guard::slot_dir().join("autoclean-dry-run.txt");
@@ -429,7 +423,6 @@ impl App {
             &self.run_next,
             &self.dry_run,
             &self.wake,
-            &self.net,
             &self.pause,
             &self.resume,
             &self.log,
@@ -571,7 +564,6 @@ fn main() {
         rows: Vec::new(),
         cmds: tx,
         wake: MenuItem::new("Wake frozen apps now", true, None),
-        net: MenuItem::new("Fix network (reconnect VPN)", true, None),
         pause: MenuItem::new("Pause busy builds for 45 s", true, None),
         run_next: MenuItem::new("Start the next waiting build now", true, None),
         dry_run: MenuItem::new("What will auto clean remove?", true, None),
