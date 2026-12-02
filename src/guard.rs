@@ -21,7 +21,7 @@ pub const NOTIFY_EVERY_S: f64 = 300.0;
 /// Low disk stays low for hours: warn again only after an hour, or when 1 GB more is gone.
 pub const DISK_WARN_EVERY_S: f64 = 3600.0;
 pub const DISK_WARN_DROP_GB: f64 = 1.0;
-/// Last resort before a freeze (owner, 1 Dec): under this much swap room the queue pauses builds
+/// Last resort before a freeze: under this much swap room the queue pauses builds
 /// even before memory reads critical (queue::hang_risk), after the Ollama model is unloaded.
 pub const LAST_RESORT_SWAP_MB: f64 = 1024.0;
 /// Ollama's model runner: unloaded (`ollama stop`, never a signal) at Warn; the next call reloads it.
@@ -544,8 +544,8 @@ pub fn now_ms() -> u64 {
 }
 
 /// Every process of every Mac app (main binary, bundle helpers, their children), stopped or
-/// not, minus the builds the guard holds. A hung app is often not in state T (Term was S/U on
-/// 16 Nov) and its helpers live outside Contents/MacOS: only CONT to the whole bundle woke it.
+/// not, minus the builds the guard holds. A hung app is often not in state T (a hung terminal app
+/// was S/U) and its helpers live outside Contents/MacOS: only CONT to the whole bundle woke it.
 pub fn wake_targets(procs: &[Proc], paused: &HashMap<i32, f64>) -> Vec<i32> {
     let held: Vec<i32> = paused.keys().flat_map(|p| tree(*p, procs)).collect();
     let mut out: Vec<i32> = procs

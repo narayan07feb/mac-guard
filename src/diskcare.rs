@@ -1,11 +1,12 @@
-//! Disk care on its own (owner, 19 Nov: "these all things should be done by mac-guard by own"):
+//! Disk care on its own:
 //! what auto clean adds to its fixed list, with no human list.
 //!
 //! - Tool caches: `uv cache prune`, `brew cleanup`, `npm cache verify`,
 //!   `xcrun simctl delete unavailable` (each tool rebuilds what it needs).
 //! - `build/` and `.gradle/` of any Gradle project or worktree whose files were not touched for 7+
 //!   days and that no Gradle daemon or queued build works in (they rebuild).
-//! - Git worktrees (`work-app-wt-*`, ForgeByte game worktrees; never a main tree or a game
+//! - Git worktrees (folders under ~/Documents/code whose name starts with a prefix listed in
+//!   ~/.mac-guard/worktree-prefixes, ForgeByte game worktrees; never a main tree or a game
 //!   session folder), removed with `git worktree remove` (never rm -rf; the branch stays) only when
 //!   every check passes: no changes or untracked files, the branch is on origin with nothing
 //!   unpushed (or merged), no stash for it, untouched 14+ days, no build and no process in it.
@@ -174,9 +175,23 @@ pub fn project_kept(project: &Path, used: &InUse) -> Option<String> {
         .then(|| format!("changed in the last {PROJECT_IDLE_DAYS} days"))
 }
 
-/// Linked worktrees auto clean may look at: `work-app-wt-*` and ForgeByte game worktrees
+/// Worktree name prefixes under ~/Documents/code that auto clean may look at: one per line in
+/// `~/.mac-guard/worktree-prefixes` (kept outside the repo; no file = none).
+pub fn worktree_prefixes(home: &Path) -> Vec<String> {
+    std::fs::read_to_string(home.join(".mac-guard/worktree-prefixes"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(String::from)
+        .collect()
+}
+
+/// Linked worktrees auto clean may look at: folders under ~/Documents/code named with a
+/// [`worktree_prefixes`] prefix, and ForgeByte game worktrees
 /// (`<game>-wt-*`); never a main tree (its `.git` is a folder) or a session folder.
 pub fn worktrees(home: &Path) -> Vec<PathBuf> {
+    let prefixes = worktree_prefixes(home);
     let mut out: Vec<PathBuf> = roots(home)
         .iter()
         .filter_map(|r| std::fs::read_dir(r).ok())
@@ -187,7 +202,7 @@ pub fn worktrees(home: &Path) -> Vec<PathBuf> {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
-            n.starts_with("work-app-wt-")
+            prefixes.iter().any(|x| n.starts_with(x.as_str()))
                 || (p.starts_with(home.join("Documents/ForgeByte/games")) && n.contains("-wt-"))
         })
         .collect();
@@ -437,6 +452,39 @@ mod tests {
             "git worktree add -q -b b ../wt && cd ../wt && echo b > b && git add b && git commit -qm b && git push -q -u origin b",
         );
         (base.join("wt"), base)
+    }
+
+    #[test]
+    fn worktrees_under_code_need_a_listed_prefix() {
+        let home = std::env::temp_dir().join(format!("mg-prefix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let code = home.join("Documents/code");
+        for (dir, linked) in [
+            ("work-wt-1", true),
+            ("other-wt-2", true),
+            ("work-wt-main", false),
+        ] {
+            std::fs::create_dir_all(code.join(dir)).unwrap();
+            if linked {
+                std::fs::write(code.join(dir).join(".git"), "gitdir: x").unwrap();
+            } else {
+                std::fs::create_dir_all(code.join(dir).join(".git")).unwrap();
+            }
+        }
+        assert!(worktrees(&home).is_empty(), "no prefix file: none");
+        std::fs::create_dir_all(home.join(".mac-guard")).unwrap();
+        std::fs::write(
+            home.join(".mac-guard/worktree-prefixes"),
+            "# local only\n\nwork-wt-\n",
+        )
+        .unwrap();
+        assert_eq!(worktree_prefixes(&home), ["work-wt-"]);
+        assert_eq!(
+            worktrees(&home),
+            [code.join("work-wt-1")],
+            "listed prefix, linked worktree only (never a main tree)"
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     fn age(base: &Path) {

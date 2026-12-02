@@ -2,6 +2,7 @@
 name = "mac-guard"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "Keeps the Mac responsive while several Gradle builds run: menu bar status, pauses the youngest build when memory is critical."
 
 [dependencies]

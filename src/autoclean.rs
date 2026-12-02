@@ -1,5 +1,5 @@
-//! Auto clean (owner 2026-11-15, extended 19 Nov: "these all things should be done by mac-guard
-//! by own"): when the disk has under 30 GB free (owner 1 Dec; swap grows on this disk) (at most once in 6 hours, every 30 minutes under
+//! Auto clean: when the disk has under 30 GB free (swap grows on this disk; at most once in 6
+//! hours, every 30 minutes under
 //! 8 GB), and once a week anyway, it deletes rebuildable things through the safe clean path
 //! (`clean::run`: the build queue at high priority, at most 10 minutes, then no busy Gradle daemon).
 //!
@@ -21,7 +21,7 @@ pub const EVERY_S: u64 = 6 * 3600;
 pub const WEEK_S: u64 = 7 * 86400;
 const CACHE_ENTRY_DAYS: u64 = 7;
 const VERSION_IDLE_DAYS: u64 = 14;
-/// Under this much free disk the 6-hour wait is skipped (owner 2026-11-16): swap and builds need room
+/// Under this much free disk the 6-hour wait is skipped: swap and builds need room
 /// now. A run still waits URGENT_GAP_S after the last one, so a disk with nothing left to clean is not
 /// cleaned again and again.
 pub const URGENT_GB: f64 = 8.0;

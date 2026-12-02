@@ -1,6 +1,6 @@
 // mac-guard build queue: one heavy Gradle build at a time on this Mac, in priority order.
 //
-// Every build joins the queue (owner 2026-11-16), except a build with no tasks (an IDE sync builds
+// Every build joins the queue, except a build with no tasks (an IDE sync builds
 // models only) or one that asks only for small admin tasks (help, tasks, clean, IDE sync task ...).
 // The class comes from a task's own name, not its module: release builds first, then installs and
 // device tests, then the rest (unit tests, compile, lint, debug assemble, publish).
@@ -118,8 +118,8 @@ abstract class MacGuardEnd implements Plugin<Gradle> {
 
 // The queue class of one task name (its last part): 2 release, 3 device, 4 everything else
 // (unit tests, compile, lint, debug assemble, publish), 9 free (never queued): IDE sync and small
-// admin tasks. Owner 2026-11-16: "ideally all gradle should be queue" (three work-app unit
-// test runs at ~7 GB each filled the 24 GB Mac while tests were free).
+// admin tasks. Unit tests are queued too: three large unit test runs at ~7 GB each filled a
+// 24 GB Mac while tests were free.
 class MacGuardKind {
     static final Set<String> FREE = ['help', 'tasks', 'projects', 'properties', 'dependencies',
         'clean', 'wrapper', 'prepareKotlinBuildScriptModel'] as Set

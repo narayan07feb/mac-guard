@@ -15,15 +15,14 @@
 //! Memory: each build's peak memory (its daemon, workers and test JVMs) is measured and kept in
 //! history.tsv beside its time; its estimate is the median of the last five, else 7 GB for unit
 //! tests, 5 GB for assemble and bundle, 2 GB for lint, 4 GB for the rest. With nothing running,
-//! the next build always starts at once (owner, 19 Nov: "we should allow at least one if there is
-//! no release build"): the disk and memory gates and the memory hold only keep the 2nd and later
+//! the next build always starts at once (unless a release build runs): the disk and memory gates and the memory hold only keep the 2nd and later
 //! builds waiting. Beside running builds, one more starts only when the memory
 //! free for builds, less what the running ones may still grow to their estimate, holds its estimate
 //! and a 4 GB margin, and the disk has 20 GB free (the 30 % gate gives way to the budget then). A later build that fits may pass the first one only when it does not push
 //! the first one's predicted start back (backfill). The plan predicts each start: "starts ~HH:MM
 //! (after X ends, frees ~N GB)".
 //!
-//! Pausing (owner, 19 Nov: "all if mac guard feel it can hang the system"): when memory is critical
+//! Pausing (only when the Mac could hang): when memory is critical
 //! and not getting better (two readings), the running build of the lowest class, newest first (a
 //! build outside the queue or a hung one counts as low), is paused: SIGSTOP to its process tree,
 //! and to the Kotlin daemon when it is the only build (an IDE sharing it waits too). One every 30 s
@@ -33,8 +32,7 @@
 //! minutes is resumed anyway and new builds wait for room instead. Builds are never killed; a
 //! guard that stopped resumes what it left paused (`queue-paused`).
 //!
-//! Builds outside the queue (owner, 19 Nov: "pause all the gradle process which is not in the
-//! queue"): a busy Gradle daemon the queue does not know (an IDE sync, a build started before the
+//! Builds outside the queue: a busy Gradle daemon the queue does not know (an IDE sync, a build started before the
 //! init script) joins the queue as a running build "<folder> (outside the queue)": it counts in
 //! the memory budget, so queued builds wait for it. It is never stopped for being outside (19 Nov
 //! 20:19: a stopped daemon held the shared ~/.gradle locks and every other build waited 13
@@ -456,7 +454,7 @@ impl Queue {
         };
         // the guard may have seen this daemon first, busy starting up, and taken it for a build
         // outside the queue: this JOIN is that build, so it queues like any other (20 Nov: such
-        // JOINs shared the outside entry and every feature-v2 build skipped the queue)
+        // JOINs shared the outside entry and every build of one project skipped the queue)
         if pid > 0
             && let Some(i) = self.running.iter().position(|h| h.pid == pid && h.outside)
         {
@@ -474,8 +472,7 @@ impl Queue {
         self.next_id
     }
 
-    /// Gradle builds running outside the queue (owner, 19 Nov: "pause all the gradle process
-    /// which is not in the queue"): each joins the queue by its class as `<folder> (outside the
+    /// Gradle builds running outside the queue: each joins the queue by its class as `<folder> (outside the
     /// queue)`. [`Queue::outside_acts`] then stops it while it waits and resumes it on its turn;
     /// with nothing else running it starts at once (the at-least-one rule). `seen`: busy daemons
     /// not in the queue (pid, folder).
@@ -613,7 +610,7 @@ impl Queue {
             .collect()
     }
 
-    /// Starts the first waiting build now, whatever the gates say (the owner asked for it: menu,
+    /// Starts the first waiting build now, whatever the gates say (the user asked for it: menu,
     /// or `mac-guard queue run`). Returns its name; None when nothing waits.
     pub fn start_next(&mut self, now: u64) -> Option<String> {
         loop {
@@ -673,7 +670,7 @@ impl Queue {
         if w.key == CLEAN_KEY {
             return true; // frees disk and builds nothing
         }
-        // owner, 19 Nov: "we should allow at least one if there is no release build": with
+        // with no release build running, at least one build is allowed: with
         // nothing running, one build always starts, whatever the disk or memory gate says (the
         // gates and the memory hold only keep the 2nd and later ones waiting)
         let _ = now;
@@ -975,7 +972,7 @@ impl Queue {
             }
         }
         let gap = |t: Option<u64>| t.is_none_or(|t| now.saturating_sub(t) >= PAUSE_GAP_MS);
-        // owner, 19 Nov: unless a release build runs, at least one build keeps running: the last
+        // unless a release build runs, at least one build keeps running: the last
         // one is never paused, and when all are paused one is resumed at once
         let release = self.running.iter().chain(&self.stalled).any(|e| e.release);
         let unpaused = self
@@ -1450,7 +1447,7 @@ pub fn resume_left(dir: &Path) {
 }
 
 /// Memory is near the hang line and not getting better: memory critical (or swap room under
-/// LAST_RESORT_SWAP_MB, owner 1 Dec), and free memory and swap room no higher than half a minute ago.
+/// LAST_RESORT_SWAP_MB), and free memory and swap room no higher than half a minute ago.
 pub fn hang_risk(now: &crate::guard::Reading, before: Option<&crate::guard::Reading>) -> bool {
     use crate::guard::Level;
     (now.level() == Level::Critical || now.swap_free_mb < crate::guard::LAST_RESORT_SWAP_MB)
@@ -2488,7 +2485,7 @@ mod tests {
         assert_eq!(
             p.dispatch(12 * s, &Budget::plenty()).len(),
             1,
-            "a paused hung build is not running: one build runs (owner rule)"
+            "a paused hung build is not running: one build runs (the one-build rule)"
         );
         let plan = p.plan(12 * s, &tight());
         assert!(
@@ -2812,7 +2809,7 @@ mod tests {
 
     #[test]
     fn with_nothing_running_one_build_always_starts_beside_a_release_build_others_wait() {
-        // owner, 19 Nov: "we should allow at least one if there is no release build"
+        // at least one build is allowed when no release build runs
         let low = || Budget {
             avail_mb: 0.0,
             room: Err("disk 16 GB free (needs 20 GB)".to_string()),

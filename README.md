@@ -69,6 +69,8 @@ Waiting before the start is the normal queue: a paused Gradle build holds locks 
   Never `~/.gradle`, `modules-2` or a worktree: clean worktrees idle 7+ days are only listed in
   the menu, to delete by hand. Each path and the MB freed go to the log.
   `mac-guard autoclean --dry-run` prints what it would delete.
+  Worktrees under `~/Documents/code` are looked at only when their folder name starts with a
+  prefix listed in `~/.mac-guard/worktree-prefixes` (one per line, `#` comments; no file = none).
 
 - Gradle and Kotlin daemons and workers run at nice 10 (lower priority), so prompts, editors and the UI
   win the CPU while a build runs. Builds are never paused or killed for it.
@@ -94,3 +96,7 @@ Open log · Quit (resumes builds first).
                             the home folder or less than two folders deep (~, ~/.gradle)
 
 Log: `~/Library/Logs/mac-guard.log`. Tests: `cargo test`.
+
+## License
+
+MIT, see `LICENSE`.
