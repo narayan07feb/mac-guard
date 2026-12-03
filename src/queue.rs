@@ -683,7 +683,11 @@ impl Queue {
         }
         // one heavy job at a time: a render starts alone, nothing starts beside a render
         if is_render(&w.key) {
-            return !self.real_running() && !self.any_paused();
+            // also not beside a hung build or a Gradle build outside the queue (an IDE)
+            return !self.real_running()
+                && self.stalled.is_empty()
+                && self.outside.is_empty()
+                && !self.any_paused();
         }
         if self.running.iter().any(|e| is_render(&e.key)) {
             return false;
@@ -1867,6 +1871,22 @@ mod tests {
         assert!(q.pressure(200 * min, true, false, &[]).is_empty());
         assert!(q.running[0].paused_at.is_none());
         assert!(default_mem("render|reel") > 0.0);
+    }
+
+    #[test]
+    fn a_render_waits_for_a_gradle_build_outside_the_queue() {
+        let mut q = Queue::default();
+        let render = q.join(5, 9, "render|reel", "render: reel", 0, None);
+        q.outside.push(Outside {
+            pid: 42,
+            name: "IDE build".into(),
+            seen: 0,
+            paused_at: None,
+            capped: false,
+        });
+        assert!(q.dispatch(1, &Budget::plenty()).is_empty());
+        q.outside.clear();
+        assert_eq!(first(q.dispatch(2, &Budget::plenty())), Some(render));
     }
 
     fn mem(avail_mb: f64) -> Budget {
