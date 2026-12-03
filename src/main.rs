@@ -147,6 +147,7 @@ fn guard_thread(
             autoclean::start();
         }
         guard::lower_builds(&procs, &mut s);
+        guard::swap_alert(&r, &mut s, t);
         let warned = s.disk_warned;
         let queued: Vec<i32> = q
             .lock()
@@ -519,6 +520,9 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("autoclean") {
         std::process::exit(autoclean::run(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("run") {
+        std::process::exit(clean::run_queued(&args[1..]));
     }
     if args.first().map(String::as_str) == Some("clean") {
         std::process::exit(clean::run(&args[1..]));

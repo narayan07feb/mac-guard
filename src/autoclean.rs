@@ -1,14 +1,15 @@
 //! Auto clean: when the disk has under 30 GB free (swap grows on this disk; at most once in 6
-//! hours, every 30 minutes under
-//! 8 GB), and once a week anyway, it deletes rebuildable things through the safe clean path
-//! (`clean::run`: the build queue at high priority, at most 10 minutes, then no busy Gradle daemon).
+//! hours, every 30 minutes under 20 GiB), and once a week anyway, it deletes rebuildable things
+//! through the safe clean path (`clean::run`: the build queue at high priority, at most 10
+//! minutes, then no busy Gradle daemon).
 //!
-//! The list, nothing else: Gradle build-cache entries older than 7 days, old top-level transform
-//! caches, caches and wrapper dists of Gradle versions no wrapper on disk and no running Gradle
-//! uses and unused 14+ days, Xcode DerivedData (not while Xcode runs), `build/` folders of the
+//! The list, nothing else: the Gradle build cache (`caches/build-cache-1`), old top-level
+//! transform caches, wrapper dists of Gradle versions no wrapper on disk and no running Gradle
+//! uses and unused 14+ days, browser disk caches (only while that browser is closed), Xcode DerivedData (not while Xcode runs), `build/` folders of the
 //! ForgeByte game repos (not changed in 2 h), ci-local temp copies, and (see `diskcare`) tool
 //! caches, `build/` and `.gradle/` of projects untouched 7+ days, and idle worktrees that pass
-//! every check. Never `~/.gradle` itself or `modules-2` (jars a running build reads). Low memory
+//! every check. Never `~/.gradle` itself, `modules-2` (jars a running build reads) or a
+//! version's own `caches/<version>`. Low memory
 //! never triggers it: deleting files frees no memory.
 
 use std::path::{Path, PathBuf};
@@ -24,8 +25,37 @@ const VERSION_IDLE_DAYS: u64 = 14;
 /// Under this much free disk the 6-hour wait is skipped: swap and builds need room
 /// now. A run still waits URGENT_GAP_S after the last one, so a disk with nothing left to clean is not
 /// cleaned again and again.
-pub const URGENT_GB: f64 = 8.0;
+pub const URGENT_GB: f64 = 21.47; // 20 GiB: swap grows on this disk, so clean every 30 min below it
 pub const URGENT_GAP_S: u64 = 30 * 60;
+/// (the browser's main binary, its disk cache under the home folder).
+const BROWSER_CACHES: &[(&str, &str)] = &[
+    (
+        "Google Chrome.app/Contents/MacOS/Google Chrome",
+        "Library/Caches/Google/Chrome",
+    ),
+    (
+        "Dia.app/Contents/MacOS/Dia",
+        "Library/Caches/company.thebrowser.dia",
+    ),
+    (
+        "Firefox.app/Contents/MacOS/firefox",
+        "Library/Caches/Firefox",
+    ),
+    (
+        "Safari.app/Contents/MacOS/Safari",
+        "Library/Caches/com.apple.Safari",
+    ),
+];
+/// A browser's disk cache, only while that browser is closed (never its profile).
+fn browser_caches(home: &Path, runs: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
+    BROWSER_CACHES
+        .iter()
+        .filter(|(app, _)| !runs(app))
+        .map(|(_, cache)| home.join(cache))
+        .filter(|d| d.is_dir())
+        .collect()
+}
+
 const RECENT: Duration = Duration::from_secs(2 * 3600);
 
 fn home() -> PathBuf {
@@ -123,8 +153,9 @@ pub fn targets(home: &Path, now: SystemTime) -> Vec<PathBuf> {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         names.sort();
+        // never a version's own cache (`caches/<version>`): builds of that version read it
         for n in names {
-            if n.starts_with("transforms-") || unused(&n, &caches.join(&n)) {
+            if n.starts_with("transforms-") || n == "build-cache-1" {
                 out.push(caches.join(n));
             }
         }
@@ -142,11 +173,11 @@ pub fn targets(home: &Path, now: SystemTime) -> Vec<PathBuf> {
             out.push(d);
         }
     }
+    let procs = crate::guard::processes();
+    let runs = |app: &str| procs.iter().any(|p| p.command.contains(app));
+    out.extend(browser_caches(home, &runs));
     // Xcode rebuilds DerivedData (not while it runs)
-    let xcode = crate::guard::processes()
-        .iter()
-        .any(|p| p.command.contains("Xcode.app/Contents/MacOS/Xcode"));
-    if !xcode {
+    if !runs("Xcode.app/Contents/MacOS/Xcode") {
         out.extend(sorted_dirs(
             &home.join("Library/Developer/Xcode/DerivedData"),
         ));
@@ -455,7 +486,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn it_runs_on_low_disk_every_6_hours_or_every_30_minutes_under_8_gb() {
+    fn caches_go_but_never_a_version_cache_a_tool_cache_or_an_open_browser_s() {
+        let home = std::env::temp_dir().join(format!("mg-targets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        for d in [
+            ".gradle/caches/9.5.1",
+            ".gradle/caches/modules-2",
+            ".gradle/caches/build-cache-1",
+            ".gradle/caches/transforms-4",
+            ".cache/some-tool",
+            "Library/Caches/Google/Chrome",
+            "Library/Caches/Firefox",
+        ] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        let got = targets(&home, SystemTime::now());
+        let has = |d: &str| got.contains(&home.join(d));
+        assert!(has(".gradle/caches/build-cache-1") && has(".gradle/caches/transforms-4"));
+        assert!(!has(".gradle/caches/9.5.1") && !has(".gradle/caches/modules-2"));
+        assert!(
+            !got.iter().any(|p| p.starts_with(home.join(".cache"))),
+            "nothing under ~/.cache: {got:?}"
+        );
+        let open = |app: &str| app.contains("Google Chrome");
+        assert_eq!(
+            browser_caches(&home, &open),
+            [home.join("Library/Caches/Firefox")],
+            "Chrome runs: its cache stays"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn it_runs_on_low_disk_every_6_hours_or_every_30_minutes_under_20_gib() {
         assert!(due(29.0, 100_000, None), "under 30 GB: clean");
         assert!(
             !due(30.0, 100_000, Some(100_000 - 3600)),
@@ -467,20 +530,20 @@ mod tests {
         );
         assert!(!due(80.0, WEEK_S, Some(1)));
         assert!(
-            !due(12.0, 100_000, Some(100_000 - EVERY_S + 1)),
+            !due(25.0, 100_000, Some(100_000 - EVERY_S + 1)),
             "ran under 6 h ago"
         );
-        assert!(due(10.0, 100_000, Some(100_000 - EVERY_S)));
+        assert!(due(25.0, 100_000, Some(100_000 - EVERY_S)));
         assert!(
-            !due(10.0, 100_000, Some(100_000 - 3600)),
-            "10 GB: still the 6-hour wait"
+            !due(21.5, 100_000, Some(100_000 - 3600)),
+            "just above 20 GiB: still the 6-hour wait"
         );
         assert!(
-            due(7.9, 100_000, Some(100_000 - URGENT_GAP_S)),
-            "under 8 GB: 30 minutes after the last run is enough"
+            due(21.4, 100_000, Some(100_000 - URGENT_GAP_S)),
+            "under 20 GiB: 30 minutes after the last run is enough"
         );
         assert!(
-            !due(7.9, 100_000, Some(100_000 - URGENT_GAP_S + 1)),
+            !due(10.0, 100_000, Some(100_000 - URGENT_GAP_S + 1)),
             "but not sooner"
         );
     }

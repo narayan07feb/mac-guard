@@ -62,7 +62,7 @@ Waiting before the start is the normal queue: a paused Gradle build holds locks 
 - Swap is read as swap room: free space in the swap files plus free disk above 10 GB. macOS adds
   swap files as needed, so the files alone read near 0 on a healthy Mac (0 right after a boot).
 
-- Disk under 30 GB free (swap grows on this disk): auto clean (at most once in 6 hours; under 8 GB, every 30 minutes at most), through the safe clean path.
+- Disk under 30 GB free (swap grows on this disk): auto clean (at most once in 6 hours; under 20 GiB, every 30 minutes at most), through the safe clean path.
   Only this list: `~/.gradle/caches/build-cache-1`, old `caches/transforms-*`, caches of Gradle
   versions no repo's wrapper and no running Gradle uses, `build/` folders of the ForgeByte game
   repos and ci-local temp copies (a `build/` or copy changed in the last 2 hours is skipped).
@@ -96,6 +96,14 @@ Open log · Quit (resumes builds first).
                             the home folder or less than two folders deep (~, ~/.gradle)
 
 Log: `~/Library/Logs/mac-guard.log`. Tests: `cargo test`.
+
+## Heavy jobs that are not Gradle
+
+`mac-guard run <name> -- <command> [args...]` runs a heavy job (for example an ffmpeg video render) in its turn in the build queue: it waits behind every Gradle build, runs alone, and is never paused. Without a running mac-guard it runs at once.
+
+## Swap alert
+
+When the swap files go over 80 % used, mac-guard writes one alert file (swap, swap room, disk and memory) into the folder named in `~/.mac-guard/alert-dir`. One alert per crossing, at most one an hour; it alerts again after swap drops under 75 %. No file, no alert.
 
 ## License
 

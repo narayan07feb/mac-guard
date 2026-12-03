@@ -136,6 +136,43 @@ pub fn run_waiting(args: &[String], max_wait: Option<Duration>) -> i32 {
     code
 }
 
+/// `mac-guard run <name> -- <command>...`: runs a heavy non-Gradle job (a video render) in its
+/// turn in the build queue, alone and after the Gradle builds; holds the turn until it ends.
+/// Without a running mac-guard it runs at once. Exits with the command's code.
+pub fn run_queued(args: &[String]) -> i32 {
+    let Some((name, cmd)) = split_run_args(args) else {
+        eprintln!("usage: mac-guard run <name> -- <command> [args...]");
+        return 2;
+    };
+    let slot = UnixStream::connect(crate::queue::socket_path(&guard::slot_dir())).ok();
+    if let Some(s) = &slot {
+        let mut w = s;
+        let _ = writeln!(
+            w,
+            "JOIN cls=5 pid={} key={}{name} build=render: {name}",
+            std::process::id(),
+            crate::queue::RENDER_PREFIX
+        );
+        if !wait_turn(s, None) {
+            println!("the build queue went away: running now");
+        }
+    }
+    let code = std::process::Command::new(&cmd[0])
+        .args(&cmd[1..])
+        .status()
+        .map_or(127, |st| st.code().unwrap_or(1));
+    drop(slot);
+    code
+}
+
+/// `<name> -- <command>...` -> (name with no spaces, command).
+fn split_run_args(args: &[String]) -> Option<(String, &[String])> {
+    let (name, rest) = args.split_first()?;
+    let cmd = rest.strip_prefix(&["--".to_string()][..])?;
+    let name: String = name.split_whitespace().collect::<Vec<_>>().join("-");
+    (!name.is_empty() && !cmd.is_empty()).then_some((name, cmd))
+}
+
 /// Light builds do not use the queue: waits until no Gradle daemon works (two quiet checks).
 pub fn wait_quiet() {
     let mut told = false;
@@ -174,6 +211,18 @@ mod tests {
         assert!(!wait_turn(&ours, Some(Duration::from_millis(300))));
         assert!(t.elapsed() < Duration::from_secs(3), "gave up in time");
         drop(queue);
+    }
+
+    #[test]
+    fn run_takes_a_name_then_the_command_after_two_dashes() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let a = v(&["reel 3", "--", "ffmpeg", "-i", "x.mp4"]);
+        let (name, cmd) = split_run_args(&a).unwrap();
+        assert_eq!(name, "reel-3", "no spaces in the queue key");
+        assert_eq!(cmd, &a[2..]);
+        assert!(split_run_args(&v(&["reel", "ffmpeg"])).is_none(), "no --");
+        assert!(split_run_args(&v(&["reel", "--"])).is_none(), "no command");
+        assert!(split_run_args(&v(&[])).is_none());
     }
 
     #[test]
