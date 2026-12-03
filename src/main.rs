@@ -133,6 +133,7 @@ fn guard_thread(
         disk_warned: guard::load_disk_warned(),
         ..State::default()
     };
+    (s.swap_alerted, s.swap_over) = guard::load_swap_state();
     let mut held_until: Option<(f64, Vec<i32>)> = None;
     let mut mem_logged: Option<(f64, Level)> = None;
     loop {

@@ -124,6 +124,21 @@ pub const SWAP_ALERT_PCT: f64 = 80.0;
 pub const SWAP_CLEAR_PCT: f64 = 75.0;
 pub const SWAP_ALERT_EVERY_S: f64 = 3600.0;
 
+/// The swap alert state kept across restarts: `<last alert, epoch s> <over 0|1>`.
+fn swap_state_file() -> PathBuf {
+    slot_dir().join("swap-alert.state")
+}
+
+/// (last alert time, over) from the state file; (None, false) when there is none.
+pub fn load_swap_state() -> (Option<f64>, bool) {
+    parse_swap_state(&std::fs::read_to_string(swap_state_file()).unwrap_or_default())
+}
+
+fn parse_swap_state(text: &str) -> (Option<f64>, bool) {
+    let (at, over) = text.trim_end().split_once(' ').unwrap_or_default();
+    (at.parse().ok(), over == "1")
+}
+
 /// Whether to send a swap alert now: on the crossing over SWAP_ALERT_PCT, at most once an hour.
 pub fn swap_alert_due(used_pct: f64, s: &mut State, now: f64) -> bool {
     if used_pct < SWAP_CLEAR_PCT {
@@ -138,6 +153,14 @@ pub fn swap_alert_due(used_pct: f64, s: &mut State, now: f64) -> bool {
         s.swap_alerted = Some(now);
     }
     due
+}
+
+fn save_swap_state(s: &State) {
+    let at = s.swap_alerted.map_or(String::new(), |t| format!("{t:.0}"));
+    let _ = std::fs::write(
+        swap_state_file(),
+        format!("{at} {}\n", u8::from(s.swap_over)),
+    );
 }
 
 /// Writes `text` as `<dir>/<name>.md`, never over an existing file (a second one in the same
@@ -173,7 +196,12 @@ pub fn swap_alert(r: &Reading, s: &mut State, now: f64) {
     } else {
         0.0
     };
-    if !swap_alert_due(pct, s, now) {
+    let before = (s.swap_alerted, s.swap_over);
+    let due = swap_alert_due(pct, s, now);
+    if before != (s.swap_alerted, s.swap_over) {
+        save_swap_state(s);
+    }
+    if !due {
         return;
     }
     let Ok(dir) = std::fs::read_to_string(slot_dir().join("alert-dir")) else {
@@ -1092,6 +1120,20 @@ mod tests {
             swap_alert_due(85.0, &mut s, 3600.0),
             "an hour after the last one"
         );
+    }
+
+    #[test]
+    fn the_swap_state_file_is_read_back() {
+        assert_eq!(
+            parse_swap_state("1764756000 1\n"),
+            (Some(1764756000.0), true)
+        );
+        assert_eq!(
+            parse_swap_state("1764756000 0"),
+            (Some(1764756000.0), false)
+        );
+        assert_eq!(parse_swap_state(" 0\n"), (None, false), "never alerted");
+        assert_eq!(parse_swap_state(""), (None, false));
     }
 
     #[test]

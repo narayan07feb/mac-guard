@@ -63,10 +63,11 @@ Waiting before the start is the normal queue: a paused Gradle build holds locks 
   swap files as needed, so the files alone read near 0 on a healthy Mac (0 right after a boot).
 
 - Disk under 30 GB free (swap grows on this disk): auto clean (at most once in 6 hours; under 20 GiB, every 30 minutes at most), through the safe clean path.
-  Only this list: `~/.gradle/caches/build-cache-1`, old `caches/transforms-*`, caches of Gradle
-  versions no repo's wrapper and no running Gradle uses, `build/` folders of the ForgeByte game
+  Only this list: `~/.gradle/caches/build-cache-1` (at most once in 6 hours, never while a Gradle
+  daemon works), old `caches/transforms-*`, wrapper dists of Gradle versions no repo's wrapper and
+  no running Gradle uses, disk caches of closed browsers, `build/` folders of the ForgeByte game
   repos and ci-local temp copies (a `build/` or copy changed in the last 2 hours is skipped).
-  Never `~/.gradle`, `modules-2` or a worktree: clean worktrees idle 7+ days are only listed in
+  Never `~/.gradle`, `modules-2`, a version's `caches/<version>` or a worktree: clean worktrees idle 7+ days are only listed in
   the menu, to delete by hand. Each path and the MB freed go to the log.
   `mac-guard autoclean --dry-run` prints what it would delete.
   Worktrees under `~/Documents/code` are looked at only when their folder name starts with a
@@ -103,7 +104,7 @@ Log: `~/Library/Logs/mac-guard.log`. Tests: `cargo test`.
 
 ## Swap alert
 
-When the swap files go over 80 % used, mac-guard writes one alert file (swap, swap room, disk and memory) into the folder named in `~/.mac-guard/alert-dir`. One alert per crossing, at most one an hour; it alerts again after swap drops under 75 %. No file, no alert.
+When the swap files go over 80 % used, mac-guard writes one alert file (swap, swap room, disk and memory) into the folder named in `~/.mac-guard/alert-dir`. One alert per crossing, at most one an hour (kept across restarts in `~/.mac-guard/swap-alert.state`); it alerts again after swap drops under 75 %. No file, no alert.
 
 ## License
 

@@ -3,7 +3,8 @@
 //! through the safe clean path (`clean::run`: the build queue at high priority, at most 10
 //! minutes, then no busy Gradle daemon).
 //!
-//! The list, nothing else: the Gradle build cache (`caches/build-cache-1`), old top-level
+//! The list, nothing else: the Gradle build cache (`caches/build-cache-1`, at most once in 6 hours, never beside a
+//! working Gradle daemon), old top-level
 //! transform caches, wrapper dists of Gradle versions no wrapper on disk and no running Gradle
 //! uses and unused 14+ days, browser disk caches (only while that browser is closed), Xcode DerivedData (not while Xcode runs), `build/` folders of the
 //! ForgeByte game repos (not changed in 2 h), ci-local temp copies, and (see `diskcare`) tool
@@ -155,7 +156,7 @@ pub fn targets(home: &Path, now: SystemTime) -> Vec<PathBuf> {
         names.sort();
         // never a version's own cache (`caches/<version>`): builds of that version read it
         for n in names {
-            if n.starts_with("transforms-") || n == "build-cache-1" {
+            if n.starts_with("transforms-") {
                 out.push(caches.join(n));
             }
         }
@@ -379,6 +380,16 @@ fn stamp() -> PathBuf {
     crate::guard::slot_dir().join("autoclean.last")
 }
 
+fn cache_stamp() -> PathBuf {
+    crate::guard::slot_dir().join("build-cache.last")
+}
+
+/// The whole Gradle build cache goes at most once in 6 hours, and only with no Gradle daemon
+/// working, so builds are not left uncached by every 30-minute run.
+pub fn build_cache_due(now_s: u64, last_s: Option<u64>, gradle_busy: bool) -> bool {
+    !gradle_busy && last_s.is_none_or(|l| now_s.saturating_sub(l) >= EVERY_S)
+}
+
 /// Whether the guard should start an auto clean now.
 pub fn due(disk_free_gb: f64, now_s: u64, last_s: Option<u64>) -> bool {
     let since = last_s.map(|l| now_s.saturating_sub(l));
@@ -397,7 +408,21 @@ pub fn last_run() -> Option<u64> {
 /// `mac-guard autoclean [--dry-run]`
 pub fn run(args: &[String]) -> i32 {
     let home = home();
-    let list = targets(&home, SystemTime::now());
+    let mut list = targets(&home, SystemTime::now());
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let cache = home.join(".gradle/caches/build-cache-1");
+    let busy = crate::guard::processes()
+        .iter()
+        .any(|p| p.is_daemon() && p.cpu >= crate::guard::BUSY_CPU);
+    let last = std::fs::read_to_string(cache_stamp())
+        .ok()
+        .and_then(|t| t.trim().parse().ok());
+    let with_cache = cache.is_dir() && build_cache_due(now, last, busy);
+    if with_cache {
+        list.push(cache);
+    }
     let entries = old_cache_entries(&home);
     let (worktrees, kept) = worktree_plan(&home);
     if args.iter().any(|a| a == "--dry-run") {
@@ -431,10 +456,10 @@ pub fn run(args: &[String]) -> i32 {
         }
         return 0;
     }
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
     let _ = std::fs::write(stamp(), now.to_string());
+    if with_cache {
+        let _ = std::fs::write(cache_stamp(), now.to_string());
+    }
     crate::diskcare::run_tool_cleans(&home);
     let mut code = 0;
     if !list.is_empty() {
@@ -502,7 +527,11 @@ mod tests {
         }
         let got = targets(&home, SystemTime::now());
         let has = |d: &str| got.contains(&home.join(d));
-        assert!(has(".gradle/caches/build-cache-1") && has(".gradle/caches/transforms-4"));
+        assert!(has(".gradle/caches/transforms-4"));
+        assert!(
+            !has(".gradle/caches/build-cache-1"),
+            "it has its own 6 h gap"
+        );
         assert!(!has(".gradle/caches/9.5.1") && !has(".gradle/caches/modules-2"));
         assert!(
             !got.iter().any(|p| p.starts_with(home.join(".cache"))),
@@ -515,6 +544,18 @@ mod tests {
             "Chrome runs: its cache stays"
         );
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_build_cache_goes_once_in_6_hours_and_never_beside_a_working_gradle() {
+        assert!(build_cache_due(100_000, None, false));
+        assert!(!build_cache_due(100_000, None, true), "Gradle works");
+        assert!(!build_cache_due(
+            100_000,
+            Some(100_000 - EVERY_S + 1),
+            false
+        ));
+        assert!(build_cache_due(100_000, Some(100_000 - EVERY_S), false));
     }
 
     #[test]
