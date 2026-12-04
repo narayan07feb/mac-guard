@@ -133,6 +133,7 @@ fn guard_thread(
         disk_warned: guard::load_disk_warned(),
         ..State::default()
     };
+    (s.swap_alerted, s.swap_over) = guard::load_swap_state();
     let mut held_until: Option<(f64, Vec<i32>)> = None;
     let mut mem_logged: Option<(f64, Level)> = None;
     loop {
@@ -147,6 +148,7 @@ fn guard_thread(
             autoclean::start();
         }
         guard::lower_builds(&procs, &mut s);
+        guard::swap_alert(&r, &mut s, t);
         let warned = s.disk_warned;
         let queued: Vec<i32> = q
             .lock()
@@ -519,6 +521,9 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("autoclean") {
         std::process::exit(autoclean::run(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("run") {
+        std::process::exit(clean::run_queued(&args[1..]));
     }
     if args.first().map(String::as_str) == Some("clean") {
         std::process::exit(clean::run(&args[1..]));

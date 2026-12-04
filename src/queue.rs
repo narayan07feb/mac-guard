@@ -68,6 +68,14 @@ pub const GATE_SWAP_MB: f64 = crate::guard::CRITICAL_SWAP_MB;
 pub const GATE_DISK_GB: f64 = 20.0;
 /// The key `mac-guard clean` joins with (clean.rs).
 pub const CLEAN_KEY: &str = "mac-guard-clean";
+/// Keys of heavy non-Gradle jobs (`mac-guard run`, e.g. a video render) start with this. A render
+/// runs alone (one heavy job at a time), waits behind every Gradle build, is never paused and
+/// never counted as stalled (its wrapper is idle while its child works).
+pub const RENDER_PREFIX: &str = "render|";
+
+pub fn is_render(key: &str) -> bool {
+    key.starts_with(RENDER_PREFIX)
+}
 /// A holder this many times over its estimate, idle for STALL_IDLE_MS, gives the slot on.
 pub const STALL_OVER: u64 = 3;
 pub const STALL_IDLE_PCT: f64 = 10.0;
@@ -302,6 +310,8 @@ pub fn default_mem(key: &str) -> f64 {
     let k = key.rsplit('|').next().unwrap_or(key).to_lowercase();
     if key == CLEAN_KEY {
         0.0
+    } else if is_render(key) {
+        3072.0
     } else if k
         .split(['_', ' ', ':'])
         .any(|w| w.starts_with("test") || w.ends_with("tests") || w.contains("unittest"))
@@ -317,11 +327,12 @@ pub fn default_mem(key: &str) -> f64 {
 }
 
 /// Sort key of a waiting build at `now`.
-fn rank(e: &Entry, now: u64) -> (u64, u64, u64, u64) {
+fn rank(e: &Entry, now: u64) -> (bool, u64, u64, u64, u64) {
     let aged = e
         .cls
         .saturating_sub(now.saturating_sub(e.since) / AGE_STEP_MS);
-    (aged, e.est, e.since, e.id)
+    // renders go after every Gradle build, however long they waited
+    (is_render(&e.key), aged, e.est, e.since, e.id)
 }
 
 fn median(runs: &[u64]) -> Option<u64> {
@@ -542,7 +553,7 @@ impl Queue {
         for e in self
             .running
             .iter_mut()
-            .filter(|e| e.paused_at.is_none() && e.key != CLEAN_KEY)
+            .filter(|e| e.paused_at.is_none() && e.key != CLEAN_KEY && !is_render(&e.key))
         {
             if cpu(e.pid).is_some_and(|c| c >= crate::guard::BUSY_CPU) {
                 e.lock_idle = None;
@@ -669,6 +680,17 @@ impl Queue {
     fn fits(&self, w: &Entry, b: &Budget, now: u64) -> bool {
         if w.key == CLEAN_KEY {
             return true; // frees disk and builds nothing
+        }
+        // one heavy job at a time: a render starts alone, nothing starts beside a render
+        if is_render(&w.key) {
+            // also not beside a hung build or a Gradle build outside the queue (an IDE)
+            return !self.real_running()
+                && self.stalled.is_empty()
+                && self.outside.is_empty()
+                && !self.any_paused();
+        }
+        if self.running.iter().any(|e| is_render(&e.key)) {
+            return false;
         }
         // with no release build running, at least one build is allowed: with
         // nothing running, one build always starts, whatever the disk or memory gate says (the
@@ -836,7 +858,7 @@ impl Queue {
         let mut i = 0;
         while i < self.running.len() {
             let h = &mut self.running[i];
-            if h.paused_at.is_some() || h.key == CLEAN_KEY {
+            if h.paused_at.is_some() || h.key == CLEAN_KEY || is_render(&h.key) {
                 i += 1;
                 continue;
             }
@@ -996,6 +1018,7 @@ impl Queue {
             let ok = |e: &Entry| {
                 e.paused_at.is_none()
                     && e.key != CLEAN_KEY
+                    && !is_render(&e.key)
                     && !e.capped
                     && e.pid > 1
                     && can_pause(e.pid)
@@ -1807,6 +1830,63 @@ mod tests {
 
     fn first(v: Vec<u64>) -> Option<u64> {
         v.first().copied()
+    }
+
+    #[test]
+    fn a_render_runs_alone_after_every_gradle_build_and_is_never_stalled_or_paused() {
+        let min = 60_000;
+        let mut q = Queue::default();
+        let app = q.join(4, 7, "app|assembleDebug", "app: assembleDebug", 0, None);
+        assert_eq!(first(q.dispatch(0, &Budget::plenty())), Some(app));
+        let render = q.join(5, 9, "render|reel", "render: reel", 1, None);
+        assert!(
+            q.dispatch(2, &Budget::plenty()).is_empty(),
+            "plenty of memory, still not beside a Gradle build"
+        );
+        // waited an hour (aged to class 1); a release build that joins later still goes first
+        let rel = q.join(
+            2,
+            8,
+            "app|bundleRelease",
+            "app: bundleRelease",
+            60 * min,
+            None,
+        );
+        q.running.clear();
+        assert_eq!(
+            first(q.dispatch(60 * min + 1, &Budget::plenty())),
+            Some(rel)
+        );
+        q.running.clear();
+        assert_eq!(
+            first(q.dispatch(60 * min + 2, &Budget::plenty())),
+            Some(render)
+        );
+        // nothing starts beside the render, however much room
+        let next = q.join(4, 10, "app|lint", "app: lint", 60 * min + 3, None);
+        assert!(q.dispatch(60 * min + 4, &Budget::plenty()).is_empty());
+        assert_eq!(q.waiting[0].id, next);
+        // its wrapper is idle and has no gradlew client: never stalled, never paused
+        assert_eq!(stall(&mut q, 200 * min, Some(0.0), Some(false)), None);
+        assert!(q.pressure(200 * min, true, false, &[]).is_empty());
+        assert!(q.running[0].paused_at.is_none());
+        assert!(default_mem("render|reel") > 0.0);
+    }
+
+    #[test]
+    fn a_render_waits_for_a_gradle_build_outside_the_queue() {
+        let mut q = Queue::default();
+        let render = q.join(5, 9, "render|reel", "render: reel", 0, None);
+        q.outside.push(Outside {
+            pid: 42,
+            name: "IDE build".into(),
+            seen: 0,
+            paused_at: None,
+            capped: false,
+        });
+        assert!(q.dispatch(1, &Budget::plenty()).is_empty());
+        q.outside.clear();
+        assert_eq!(first(q.dispatch(2, &Budget::plenty())), Some(render));
     }
 
     fn mem(avail_mb: f64) -> Budget {

@@ -112,6 +112,128 @@ pub struct State {
     pub disk_warned: Option<(f64, f64)>,
     /// Build processes already set to BUILD_NICE.
     pub niced: std::collections::HashSet<i32>,
+    /// Swap files over SWAP_ALERT_PCT used now; when the last swap alert went out.
+    pub swap_over: bool,
+    pub swap_alerted: Option<f64>,
+}
+
+/// Swap files used above this share: one alert file per crossing (at most one an hour), into the
+/// folder named in `<slot dir>/alert-dir` (a local setting, outside the repo; no file = no alert).
+pub const SWAP_ALERT_PCT: f64 = 80.0;
+/// Back under this share, the next crossing alerts again.
+pub const SWAP_CLEAR_PCT: f64 = 75.0;
+pub const SWAP_ALERT_EVERY_S: f64 = 3600.0;
+
+/// The swap alert state kept across restarts: `<last alert, epoch s> <over 0|1>`.
+fn swap_state_file() -> PathBuf {
+    slot_dir().join("swap-alert.state")
+}
+
+/// (last alert time, over) from the state file; (None, false) when there is none.
+pub fn load_swap_state() -> (Option<f64>, bool) {
+    parse_swap_state(&std::fs::read_to_string(swap_state_file()).unwrap_or_default())
+}
+
+fn parse_swap_state(text: &str) -> (Option<f64>, bool) {
+    let (at, over) = text.trim_end().split_once(' ').unwrap_or_default();
+    (at.parse().ok(), over == "1")
+}
+
+/// Whether to send a swap alert now: on the crossing over SWAP_ALERT_PCT, at most once an hour.
+pub fn swap_alert_due(used_pct: f64, s: &mut State, now: f64) -> bool {
+    if used_pct < SWAP_CLEAR_PCT {
+        s.swap_over = false;
+    }
+    if used_pct <= SWAP_ALERT_PCT || s.swap_over {
+        return false;
+    }
+    s.swap_over = true;
+    let due = s.swap_alerted.is_none_or(|t| now - t >= SWAP_ALERT_EVERY_S);
+    if due {
+        s.swap_alerted = Some(now);
+    }
+    due
+}
+
+fn save_swap_state(s: &State) {
+    let at = s.swap_alerted.map_or(String::new(), |t| format!("{t:.0}"));
+    let _ = std::fs::write(
+        swap_state_file(),
+        format!("{at} {}\n", u8::from(s.swap_over)),
+    );
+}
+
+/// Writes `text` as `<dir>/<name>.md`, never over an existing file (a second one in the same
+/// minute gets `-2`, `-3` ...). Returns the path written.
+pub fn write_alert(dir: &std::path::Path, name: &str, text: &str) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    for n in 1..100 {
+        let p = dir.join(if n == 1 {
+            format!("{name}.md")
+        } else {
+            format!("{name}-{n}.md")
+        });
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&p)
+        {
+            Ok(mut f) => return f.write_all(text.as_bytes()).map(|_| p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("too many alerts this minute"))
+}
+
+/// The swap alert, when due and an alert folder is set: swap use, swap room and disk in the text.
+pub fn swap_alert(r: &Reading, s: &mut State, now: f64) {
+    let Some((free, used)) = swap_files_mb() else {
+        return;
+    };
+    let pct = if free + used > 0.0 {
+        used * 100.0 / (free + used)
+    } else {
+        0.0
+    };
+    let before = (s.swap_alerted, s.swap_over);
+    let due = swap_alert_due(pct, s, now);
+    if before != (s.swap_alerted, s.swap_over) {
+        save_swap_state(s);
+    }
+    if !due {
+        return;
+    }
+    let Ok(dir) = std::fs::read_to_string(slot_dir().join("alert-dir")) else {
+        return;
+    };
+    let hhmm = Command::new("date")
+        .arg("+%H%M")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let text = format!(
+        "# mac-guard: swap {pct:.0} % used\n\nSwap files: {:.1} of {:.1} GB used. Swap room (files + disk above \
+         {SWAP_DISK_RESERVE_GB} GB): {:.1} GB. Disk free: {:.1} GB. Memory free: {} %.\n",
+        used / 1024.0,
+        (free + used) / 1024.0,
+        r.swap_free_mb / 1024.0,
+        r.disk_free_gb,
+        r.free_pct
+    );
+    match write_alert(
+        std::path::Path::new(dir.trim()),
+        &format!("{hhmm}-mac-guard-swap"),
+        &text,
+    ) {
+        Ok(p) => log(&format!(
+            "swap alert: {pct:.0} % used, wrote {}",
+            p.display()
+        )),
+        Err(e) => log(&format!(
+            "swap alert: {pct:.0} % used, could not write: {e}"
+        )),
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -969,6 +1091,62 @@ mod tests {
         assert_eq!(loaded_models(ps), ["gemma3:4b"]);
         assert!(loaded_models("NAME ID SIZE\n").is_empty());
         assert!(loaded_models("").is_empty());
+    }
+
+    #[test]
+    fn a_swap_alert_goes_out_on_the_crossing_at_most_once_an_hour() {
+        let mut s = State::default();
+        assert!(!swap_alert_due(80.0, &mut s, 0.0), "80 % is not over");
+        assert!(swap_alert_due(86.0, &mut s, 0.0), "crossing");
+        assert!(
+            !swap_alert_due(90.0, &mut s, 10.0),
+            "still over: once per crossing"
+        );
+        assert!(
+            !swap_alert_due(77.0, &mut s, 20.0),
+            "under 80 but not back under 75"
+        );
+        assert!(
+            !swap_alert_due(85.0, &mut s, 30.0),
+            "never cleared: same crossing"
+        );
+        assert!(!swap_alert_due(70.0, &mut s, 40.0));
+        assert!(
+            !swap_alert_due(85.0, &mut s, 50.0),
+            "new crossing within the hour: quiet"
+        );
+        assert!(!swap_alert_due(70.0, &mut s, 100.0));
+        assert!(
+            swap_alert_due(85.0, &mut s, 3600.0),
+            "an hour after the last one"
+        );
+    }
+
+    #[test]
+    fn the_swap_state_file_is_read_back() {
+        assert_eq!(
+            parse_swap_state("1764756000 1\n"),
+            (Some(1764756000.0), true)
+        );
+        assert_eq!(
+            parse_swap_state("1764756000 0"),
+            (Some(1764756000.0), false)
+        );
+        assert_eq!(parse_swap_state(" 0\n"), (None, false), "never alerted");
+        assert_eq!(parse_swap_state(""), (None, false));
+    }
+
+    #[test]
+    fn an_alert_never_overwrites_another() {
+        let dir = std::env::temp_dir().join(format!("mg-alert-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = write_alert(&dir, "1530-mac-guard-swap", "one").unwrap();
+        let b = write_alert(&dir, "1530-mac-guard-swap", "two").unwrap();
+        assert_eq!(a, dir.join("1530-mac-guard-swap.md"));
+        assert_eq!(b, dir.join("1530-mac-guard-swap-2.md"));
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "one");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
