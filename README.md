@@ -19,14 +19,11 @@ waiting moves a build up one class. Estimates are the median of the last five ru
 (`~/.mac-guard/history.tsv`). `mac-guard queue` and the menu show the plan with start and end
 times. Only an IDE sync (no tasks) and small admin tasks (help, tasks, clean) skip the queue. Memory gate: the
 next build takes a free slot only while the Mac has 30% memory, 0.7 GB swap room and 20 GB disk free
-(the plan shows "Waiting for room: ..."); after 20 minutes of waiting it starts anyway. Several
-builds run at once when they fit: each build's peak memory is learned (history.tsv, median of the
-last five; else 7 GB unit tests, 5 GB assemble/bundle, 2 GB lint, 4 GB other), and one more starts
-only while the memory free for builds, less what the running ones may still grow, holds its
-estimate and a 4 GB margin, and the disk has 20 GB free (beside running builds the 30% memory gate
-does not apply: the budget replaces it). A smaller build may pass a bigger one only when it does not delay it.
-The plan predicts each start ("starts ~HH:MM (after X ends, frees ~N GB)").
-When memory is critical and not getting better (two readings), the queue pauses the lowest-priority,
+(the plan shows "Waiting for room: ..."); after 20 minutes of waiting it starts anyway. One heavy
+build at a time: while a build runs (queued, a render, or a busy Gradle daemon outside the queue),
+the next one waits, however much memory is free; `mac-guard clean` runs at any time. Each build's
+peak memory is learned (history.tsv) and shown in the plan. The plan predicts each start ("starts ~HH:MM (after X ends, frees ~N GB)").
+When memory is critical or 15% free, and not getting better (two readings), the queue pauses the lowest-priority,
 newest build, a hung one included (SIGSTOP to its tree; the Kotlin daemon too when it is the only
 Gradle build, so an IDE sharing that daemon waits as well), one every 30 s, and resumes the oldest
 paused first once memory is normal and it has been paused at least 30 s; "Paused: <build> (memory)" in the plan, each pause
@@ -46,8 +43,8 @@ the script only when no Gradle build runs.
 Test: `tests/slot-test.sh` runs real Gradle builds of tiny projects against a headless queue
 (`mac-guard serve`) in a throwaway Gradle home: queued configuration, a light build that does
 not wait, a configuration-cache hit, a failed build freeing the slot, priority order, task names, the
-memory gate (with a stand-in memory reading: `mem <MB>` in `MAC_GUARD_ROOM_FILE`), one daemon with an
-included build and the configuration cache, and two small builds at once.
+memory gate (with a stand-in reading in `MAC_GUARD_ROOM_FILE`), one daemon with an
+included build and the configuration cache, and two small builds one after the other.
 
 Waiting before the start is the normal queue: a paused Gradle build holds locks the others need
 (seen with three release builds), so the queue pauses one only to keep the Mac from hanging.

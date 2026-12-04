@@ -1,5 +1,5 @@
-//! The build queue: Gradle builds on this Mac in priority order, as many at once as fit in its
-//! memory (on the 24 GB Mac one 7 GB unit-test run still runs alone).
+//! The build queue: Gradle builds on this Mac in priority order, one heavy build at a time (two
+//! test builds together ran memory from 20 % to 2 % free in about a minute).
 //!
 //! The Gradle init script (gradle/mac-guard-slot.init.gradle) connects to `<slot dir>/q.sock`,
 //! sends `JOIN cls=… pid=… key=… build=…` and blocks until it reads `GO`. It holds the slot while
@@ -13,16 +13,13 @@
 //! else 10 / 4 / 5 minutes by class; an estimate of 2 minutes or less makes a build quick.
 //!
 //! Memory: each build's peak memory (its daemon, workers and test JVMs) is measured and kept in
-//! history.tsv beside its time; its estimate is the median of the last five, else 7 GB for unit
-//! tests, 5 GB for assemble and bundle, 2 GB for lint, 4 GB for the rest. With nothing running,
-//! the next build always starts at once (unless a release build runs): the disk and memory gates and the memory hold only keep the 2nd and later
-//! builds waiting. Beside running builds, one more starts only when the memory
-//! free for builds, less what the running ones may still grow to their estimate, holds its estimate
-//! and a 4 GB margin, and the disk has 20 GB free (the 30 % gate gives way to the budget then). A later build that fits may pass the first one only when it does not push
-//! the first one's predicted start back (backfill). The plan predicts each start: "starts ~HH:MM
-//! (after X ends, frees ~N GB)".
+//! history.tsv beside its time, for the plan. One build at a time: while any build runs (queued,
+//! a render, or a busy Gradle daemon outside the queue), the next waits, whatever the memory; with
+//! nothing running, the next starts at once (the disk and memory gates only explain the wait).
+//! `mac-guard clean` runs at any time. The plan predicts each start: "starts ~HH:MM (after X
+//! ends, frees ~N GB)".
 //!
-//! Pausing (only when the Mac could hang): when memory is critical
+//! Pausing (only when the Mac could hang): when memory is critical, or PAUSE_FREE (15 %) free,
 //! and not getting better (two readings), the running build of the lowest class, newest first (a
 //! build outside the queue or a hung one counts as low), is paused: SIGSTOP to its process tree,
 //! and to the Kotlin daemon when it is the only build (an IDE sharing it waits too). One every 30 s
@@ -34,7 +31,7 @@
 //!
 //! Builds outside the queue: a busy Gradle daemon the queue does not know (an IDE sync, a build started before the
 //! init script) joins the queue as a running build "<folder> (outside the queue)": it counts in
-//! the memory budget, so queued builds wait for it. It is never stopped for being outside (
+//! the queue as running, so queued builds wait for it. It is never stopped for being outside (
 //! a stopped daemon held the shared ~/.gradle locks and every other build waited 13
 //! minutes). It ends when its daemon has been idle 1 minute.
 //!
@@ -68,6 +65,10 @@ pub const GATE_SWAP_MB: f64 = crate::guard::CRITICAL_SWAP_MB;
 pub const GATE_DISK_GB: f64 = 20.0;
 /// The key `mac-guard clean` joins with (clean.rs).
 pub const CLEAN_KEY: &str = "mac-guard-clean";
+/// Pause already at this much free memory (and falling), above Critical (12 %): free memory
+/// fell from 20 % to 2 % in about a minute with two test builds, and a background service
+/// that must answer the system in time missed its deadline before Critical was reached.
+pub const PAUSE_FREE: u32 = 15;
 /// Keys of heavy non-Gradle jobs (`mac-guard run`, e.g. a video render) start with this. A render
 /// runs alone (one heavy job at a time), waits behind every Gradle build, is never paused and
 /// never counted as stalled (its wrapper is idle while its child works).
@@ -85,9 +86,6 @@ pub const STALL_IDLE_SHARE: f64 = 0.8;
 /// A holder whose `gradlew` client has been gone this long gives the slot on (its connection
 /// usually closes first, as the build ends).
 pub const CLIENT_GONE_MS: u64 = 10 * 1000;
-
-/// Memory kept free beside the running builds' expected memory when one more starts.
-pub const MARGIN_MB: f64 = 4096.0;
 /// A build paused for memory is resumed after this long anyway (new builds wait instead).
 /// A daemon seen busy this soon after its queued build ended is that build finishing.
 const LEFT_GRACE_MS: u64 = 60_000;
@@ -159,22 +157,13 @@ pub struct Outside {
 /// What the Mac has for builds now.
 #[derive(Debug, Clone)]
 pub struct Budget {
-    /// Memory free for builds (MB): free plus what macOS can reclaim.
-    pub avail_mb: f64,
-    /// The coarse gate (memory %, swap, disk): Err says what is short.
+    /// The coarse gate (memory %, swap, disk): Err says what is short (shown in the plan).
     pub room: Result<(), String>,
-    /// Disk has 20 GB free and swap room 0.7 GB (beside running builds only memory and these
-    /// count).
-    pub space_ok: bool,
 }
 
 impl Budget {
     pub fn plenty() -> Budget {
-        Budget {
-            avail_mb: f64::MAX,
-            room: Ok(()),
-            space_ok: true,
-        }
+        Budget { room: Ok(()) }
     }
 }
 
@@ -241,53 +230,21 @@ pub fn room_in(r: &crate::guard::Reading) -> Result<(), String> {
     }
 }
 
-/// The Mac's memory (MB), read once.
-fn total_mb() -> f64 {
-    static TOTAL: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    *TOTAL.get_or_init(|| {
-        std::process::Command::new("sysctl")
-            .args(["-n", "hw.memsize"])
-            .output()
-            .ok()
-            .and_then(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .trim()
-                    .parse::<f64>()
-                    .ok()
-            })
-            .map_or(24.0 * 1024.0, |b| b / 1024.0 / 1024.0)
-    })
-}
-
 /// What a reading leaves for builds.
 pub fn budget_of(r: &crate::guard::Reading) -> Budget {
-    Budget {
-        avail_mb: f64::from(r.free_pct) / 100.0 * total_mb(),
-        room: room_in(r),
-        space_ok: r.disk_free_gb >= GATE_DISK_GB && r.swap_free_mb >= GATE_SWAP_MB,
-    }
+    Budget { room: room_in(r) }
 }
 
 /// The budget on this Mac. MAC_GUARD_ROOM_FILE (tests) replaces the reading with a file's text:
-/// empty or `ok` means plenty, `mem <MB>` means room with that much memory for builds, anything
-/// else is the reason to wait.
+/// empty or `ok` means room, anything else is the reason to wait.
 pub fn room() -> Budget {
     match std::env::var_os("MAC_GUARD_ROOM_FILE") {
         Some(f) => {
             let text = std::fs::read_to_string(f).unwrap_or_default();
             match text.trim() {
                 "" | "ok" => Budget::plenty(),
-                t => match t.strip_prefix("mem ").and_then(|m| m.trim().parse().ok()) {
-                    Some(mb) => Budget {
-                        avail_mb: mb,
-                        room: Ok(()),
-                        space_ok: true,
-                    },
-                    None => Budget {
-                        avail_mb: 0.0,
-                        room: Err(t.to_string()),
-                        space_ok: true,
-                    },
+                t => Budget {
+                    room: Err(t.to_string()),
                 },
             }
         }
@@ -658,11 +615,6 @@ impl Queue {
         }
     }
 
-    /// Memory the running builds may still take: their estimate above what they use now.
-    fn growth(&self) -> f64 {
-        self.running.iter().map(|e| (e.mem - e.rss).max(0.0)).sum()
-    }
-
     fn real_running(&self) -> bool {
         self.running.iter().any(|e| e.key != CLEAN_KEY)
     }
@@ -677,115 +629,60 @@ impl Queue {
             || self.outside.iter().any(|o| o.paused_at.is_some())
     }
 
-    fn fits(&self, w: &Entry, b: &Budget, now: u64) -> bool {
+    fn fits(&self, w: &Entry) -> bool {
         if w.key == CLEAN_KEY {
             return true; // frees disk and builds nothing
         }
-        // one heavy job at a time: a render starts alone, nothing starts beside a render
+        // a render starts alone: also not beside a hung build or one outside the queue
         if is_render(&w.key) {
-            // also not beside a hung build or a Gradle build outside the queue (an IDE)
             return !self.real_running()
                 && self.stalled.is_empty()
                 && self.outside.is_empty()
                 && !self.any_paused();
         }
-        if self.running.iter().any(|e| is_render(&e.key)) {
-            return false;
-        }
-        // with no release build running, at least one build is allowed: with
-        // nothing running, one build always starts, whatever the disk or memory gate says (the
-        // gates and the memory hold only keep the 2nd and later ones waiting)
-        let _ = now;
-        if !self.real_running() {
-            return true;
-        }
-        if self.any_paused() {
-            return false; // memory ran out: nothing new while a build is paused
-        }
-        if self.hold {
-            return false; // builds were paused for memory: one at a time until there is room
-        }
-        // beside running builds: their memory and the disk (not the coarse 30 % memory gate)
-        b.space_ok && b.avail_mb - self.growth() >= w.mem + MARGIN_MB
+        // one heavy build at a time: with any build running (queued, outside the queue or a
+        // render), nothing new starts, whatever the memory; with nothing running one always does
+        !self.real_running()
     }
 
-    /// The predicted starts of the waiting builds, in the order they go: each waits until the
-    /// running builds that end first leave it room (`b`), one after the other.
-    pub fn starts(&self, now: u64, b: &Budget) -> Vec<(u64, Start)> {
-        // (end, memory it frees, name)
-        let mut ends: Vec<(u64, f64, String)> = self
+    /// The predicted starts of the waiting builds, in the order they go: one build at a time,
+    /// each when the one before it ends (`mac-guard clean` at once).
+    pub fn starts(&self, now: u64) -> Vec<(u64, Start)> {
+        // (end, memory it frees, name) of the build that runs last so far
+        let mut last = self
             .running
             .iter()
+            .filter(|e| e.key != CLEAN_KEY)
             .map(|e| (end_of(e, now), e.mem.max(e.peak), e.build.clone()))
-            .collect();
-        let mut avail = if b.avail_mb.is_finite() && b.avail_mb < f64::MAX {
-            b.avail_mb - self.growth()
-        } else {
-            f64::MAX / 4.0
-        };
+            .max_by_key(|(t, _, _)| *t);
         let mut waiting: Vec<&Entry> = self.waiting.iter().collect();
         waiting.sort_by_key(|e| rank(e, now));
-        let mut at = now;
         let mut out = Vec::new();
         for w in waiting {
-            ends.sort_by_key(|(t, _, _)| *t);
-            let need = if w.key == CLEAN_KEY {
-                0.0
-            } else {
-                w.mem + MARGIN_MB
-            };
-            let mut after = None;
-            let mut freed = 0.0;
-            let mut start = at;
-            let alone = |ends: &[(u64, f64, String)], t: u64| ends.iter().all(|(e, _, _)| *e <= t);
-            if !(avail >= need || alone(&ends, start)) {
-                for (end, mem, name) in &ends {
-                    if *end <= start {
-                        continue;
-                    }
-                    freed += mem;
-                    start = *end;
-                    after = Some((name.clone(), freed));
-                    if avail + freed >= need || alone(&ends, start) {
-                        break;
-                    }
-                }
+            if w.key == CLEAN_KEY {
+                out.push((
+                    w.id,
+                    Start {
+                        at: now,
+                        after: None,
+                    },
+                ));
+                continue;
             }
-            // what ended before it starts gave its memory back
-            let back: f64 = ends
-                .iter()
-                .filter(|(e, _, _)| *e <= start)
-                .map(|(_, m, _)| m)
-                .sum();
-            ends.retain(|(e, _, _)| *e > start);
-            avail += back - w.mem;
-            ends.push((start + w.est * 1000, w.mem, w.build.clone()));
-            at = start;
-            out.push((w.id, Start { at: start, after }));
+            let start = match last.take() {
+                Some((end, mem, name)) => Start {
+                    at: end.max(now),
+                    after: Some((name, mem)),
+                },
+                None => Start {
+                    at: now,
+                    after: None,
+                },
+            };
+            last = Some((start.at + w.est * 1000, w.mem, w.build.clone()));
+            out.push((w.id, start));
         }
         out
-    }
-
-    /// Whether starting `c` now would push back the first waiting build `head`'s predicted start:
-    /// when `c` still runs then and the memory left would not hold both.
-    fn delays(&self, c: &Entry, head: &Entry, now: u64, b: &Budget) -> bool {
-        let Some((_, s)) = self
-            .starts(now, b)
-            .into_iter()
-            .find(|(id, _)| *id == head.id)
-        else {
-            return true;
-        };
-        if now + c.est * 1000 <= s.at {
-            return false; // ends before the big one would start
-        }
-        let freed: f64 = self
-            .running
-            .iter()
-            .filter(|e| end_of(e, now) <= s.at)
-            .map(|e| e.mem.max(e.peak))
-            .sum();
-        b.avail_mb - self.growth() + freed - c.mem < head.mem + MARGIN_MB
     }
 
     /// Starts the waiting builds that may start: in order while they fit; then a later one that
@@ -803,15 +700,7 @@ impl Queue {
                 self.held_for = None;
                 return started;
             };
-            let pick = if self.fits(head, b, now) {
-                Some(0)
-            } else {
-                (1..self.waiting.len()).find(|&i| {
-                    let c = &self.waiting[i];
-                    self.real_running() && self.fits(c, b, now) && !self.delays(c, head, now, b)
-                })
-            };
-            let Some(i) = pick else {
+            if !self.fits(head) {
                 self.held_for = if self.hold {
                     Some("builds were paused for memory; waiting for room".into())
                 } else if self.any_paused() {
@@ -819,16 +708,13 @@ impl Queue {
                 } else {
                     match &b.room {
                         Err(why) => Some(why.clone()),
-                        Ok(()) if self.real_running() => Some(format!(
-                            "memory: {:.1} GB left for builds",
-                            (b.avail_mb - self.growth()).max(0.0) / 1024.0
-                        )),
+                        Ok(()) if self.real_running() => Some("one build at a time".into()),
                         Ok(()) => None,
                     }
                 };
                 return started;
             };
-            let mut e = self.waiting.remove(i);
+            let mut e = self.waiting.remove(0);
             e.since = now;
             e.samples.clear();
             e.sampled_from = None;
@@ -1197,7 +1083,7 @@ impl Queue {
 
     /// The plan as lines: what runs now and until when, what is paused, then each waiting build
     /// with its predicted start and why.
-    pub fn plan(&self, now: u64, b: &Budget) -> Vec<String> {
+    pub fn plan(&self, now: u64) -> Vec<String> {
         let gb = |mb: f64| mb / 1024.0;
         let mut lines = Vec::new();
         for h in &self.running {
@@ -1260,7 +1146,7 @@ impl Queue {
         if let Some(why) = self.held_for.as_ref().filter(|_| !self.waiting.is_empty()) {
             lines.push(format!("Waiting for room: {why}"));
         }
-        let starts = self.starts(now, b);
+        let starts = self.starts(now);
         for (i, (id, s)) in starts.iter().enumerate() {
             let Some(e) = self.waiting.iter().find(|e| e.id == *id) else {
                 continue;
@@ -1473,7 +1359,9 @@ pub fn resume_left(dir: &Path) {
 /// LAST_RESORT_SWAP_MB), and free memory and swap room no higher than half a minute ago.
 pub fn hang_risk(now: &crate::guard::Reading, before: Option<&crate::guard::Reading>) -> bool {
     use crate::guard::Level;
-    (now.level() == Level::Critical || now.swap_free_mb < crate::guard::LAST_RESORT_SWAP_MB)
+    (now.level() == Level::Critical
+        || now.free_pct <= PAUSE_FREE
+        || now.swap_free_mb < crate::guard::LAST_RESORT_SWAP_MB)
         // a single reading is no trend (at start, or after a gap): wait for the next one
         && before.is_some_and(|b| {
             now.free_pct <= b.free_pct && now.swap_free_mb <= b.swap_free_mb + 100.0
@@ -1723,8 +1611,7 @@ fn handle(conn: UnixStream, q: Arc<Mutex<Queue>>, room: fn() -> Budget) {
     };
     let now = crate::guard::now_ms();
     if first.trim() == "PLAN" {
-        let b = room();
-        let plan = lock(&q).plan(now, &b);
+        let plan = lock(&q).plan(now);
         let _ = writeln!(
             out,
             "{}",
@@ -1821,11 +1708,7 @@ mod tests {
 
     /// One build at a time (no memory beside the first), room otherwise.
     fn tight() -> Budget {
-        Budget {
-            avail_mb: 0.0,
-            room: Ok(()),
-            space_ok: true,
-        }
+        Budget { room: Ok(()) }
     }
 
     fn first(v: Vec<u64>) -> Option<u64> {
@@ -1874,6 +1757,44 @@ mod tests {
     }
 
     #[test]
+    fn a_second_build_waits_even_with_all_memory_free_and_the_plan_says_after_which() {
+        let mut q = Queue::default();
+        let a = q.join(4, 7, "a|lintDebug", "a: lintDebug", 0, None);
+        let low = Budget {
+            room: Err("swap room low".into()),
+        };
+        assert_eq!(
+            first(q.dispatch(0, &low)),
+            Some(a),
+            "with nothing running the first build starts, whatever the gate says"
+        );
+        let b = q.join(4, 8, "b|lintDebug", "b: lintDebug", 1, None);
+        assert!(q.dispatch(2, &Budget::plenty()).is_empty(), "one at a time");
+        let plan = q.plan(3);
+        assert!(
+            plan.iter().any(|l| l.contains("after a: lintDebug ends")),
+            "{plan:?}"
+        );
+        assert!(
+            plan.iter().any(|l| l.contains("one build at a time")),
+            "{plan:?}"
+        );
+        // mac-guard clean still runs beside it
+        let c = q.join(1, 9, CLEAN_KEY, "mac-guard clean", 4, None);
+        assert_eq!(first(q.dispatch(5, &Budget::plenty())), Some(c));
+        // a busy Gradle build outside the queue counts as running too
+        q.running.retain(|e| e.key == CLEAN_KEY);
+        let o = q.join(5, 10, "ide|sync", "ide (outside the queue)", 6, None);
+        let i = q.waiting.iter().position(|e| e.id == o).unwrap();
+        let mut e = q.waiting.remove(i);
+        e.outside = true;
+        q.running.push(e);
+        assert!(q.dispatch(6, &Budget::plenty()).is_empty());
+        q.running.clear();
+        assert_eq!(first(q.dispatch(7, &Budget::plenty())), Some(b));
+    }
+
+    #[test]
     fn a_render_waits_for_a_gradle_build_outside_the_queue() {
         let mut q = Queue::default();
         let render = q.join(5, 9, "render|reel", "render: reel", 0, None);
@@ -1889,12 +1810,8 @@ mod tests {
         assert_eq!(first(q.dispatch(2, &Budget::plenty())), Some(render));
     }
 
-    fn mem(avail_mb: f64) -> Budget {
-        Budget {
-            avail_mb,
-            room: Ok(()),
-            space_ok: true,
-        }
+    fn mem(_avail_mb: f64) -> Budget {
+        Budget::plenty()
     }
 
     #[test]
@@ -1935,84 +1852,6 @@ mod tests {
         assert!(text.ends_with("app|lintDebug\t30\t30\t1500\n"), "{text}");
         assert_eq!(q.mem_of("app|lintDebug"), 1500.0);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn two_small_builds_run_together_while_a_big_one_waits_for_memory() {
-        let mut q = Queue::default();
-        let a = q.join(4, 1, "a|ktlintCheck", "a: ktlintCheck", 0, None); // 2 GB
-        let b = q.join(4, 2, "b|ktlintCheck", "b: ktlintCheck", 1, None); // 2 GB
-        let big = q.join(4, 3, "c|testDebugUnitTest", "c: testDebugUnitTest", 2, None); // 7 GB
-        // 14 GB for builds: 2 + 4 margin fits beside the first; 7 + 4 does not beside both
-        let started = q.dispatch(3, &mem(14_000.0));
-        assert_eq!(started, [a, b], "the two small ones run at once");
-        assert_eq!(q.waiting.iter().map(|e| e.id).collect::<Vec<_>>(), [big]);
-        assert!(
-            q.held_for
-                .as_deref()
-                .is_some_and(|w| w.starts_with("memory:"))
-        );
-        // one small one ends: its memory is back, the big one starts beside the other
-        q.leave(a, 60_000);
-        assert_eq!(q.dispatch(60_000, &mem(14_000.0)), [big]);
-        // what a running build already uses counts: one at 1.5 GB of its 2 GB grows 0.5 GB more
-        let mut q = Queue::default();
-        q.join(4, 1, "a|ktlintCheck", "a: ktlintCheck", 0, None);
-        q.dispatch(0, &mem(0.0));
-        q.observe(&|_| 1536.0);
-        q.join(4, 2, "c|testDebugUnitTest", "c: testDebugUnitTest", 1, None);
-        assert!(
-            q.dispatch(1, &mem(7168.0 + 4096.0 + 511.0)).is_empty(),
-            "0.5 GB growth: no room"
-        );
-        assert_eq!(q.dispatch(2, &mem(7168.0 + 4096.0 + 513.0)).len(), 1);
-    }
-
-    #[test]
-    fn a_small_build_passes_a_big_one_only_when_it_does_not_delay_it() {
-        let s = 1000;
-        // running: a (7 GB, ends at 300 s); waiting: a big build of 9 GB, which needs a's memory
-        // (6 GB free + 7 GB at 300 s = 13 GB >= 9 + 4); and a small one of 1.8 GB
-        let setup = |small_secs: u64| {
-            let mut q = Queue::default();
-            q.join(4, 1, "a|testDebugUnitTest", "a: testDebugUnitTest", 0, None);
-            q.dispatch(0, &mem(0.0));
-            q.observe(&|_| 7168.0);
-            q.mem_history
-                .insert("b|testDebugUnitTest".into(), vec![9000]);
-            q.mem_history.insert("c|lintDebug".into(), vec![1800]);
-            q.history.insert("c|lintDebug".into(), vec![small_secs]);
-            let big = q.join(4, 2, "b|testDebugUnitTest", "b: testDebugUnitTest", s, None);
-            let small = q.join(4, 3, "c|lintDebug", "c: lintDebug", 2 * s, None);
-            (q, big, small)
-        };
-        let b = mem(6000.0);
-        // a quick one ends before the big one would start: it goes now
-        let (mut q, big, small) = setup(100);
-        assert_eq!(q.dispatch(4 * s, &b), [small]);
-        let plan = q.plan(4 * s, &b);
-        let line = plan
-            .iter()
-            .find(|l| l.contains("b: testDebugUnitTest"))
-            .unwrap();
-        assert!(
-            line.contains(&format!("starts ~{}", clock(300 * s))),
-            "{line}"
-        );
-        // everything freed by then: the quick one (1.8 GB) and a (7 GB)
-        assert!(
-            line.contains("(after a: testDebugUnitTest ends, frees ~8.8 GB)"),
-            "{line}"
-        );
-        assert!(line.ends_with("~8.8 GB"), "{line}");
-        assert!(q.waiting.iter().any(|e| e.id == big));
-        // a long one would still run then, with memory the big one needs: it waits
-        let (mut q, _, small) = setup(1200);
-        assert!(
-            q.dispatch(4 * s, &b).is_empty(),
-            "it would push the big one back"
-        );
-        assert!(q.waiting.iter().any(|e| e.id == small));
     }
 
     fn running(q: &mut Queue, cls: u64, pid: i32, at: u64) -> u64 {
@@ -2079,7 +1918,7 @@ mod tests {
             q.pressure(230 * s, false, true, &outside),
             [PauseAct::Resume(12, "p12".into())]
         );
-        let plan = q.plan(230 * s, &tight());
+        let plan = q.plan(230 * s);
         assert!(
             plan.iter()
                 .any(|l| l.starts_with("Paused: p11 (memory) · pid 11")),
@@ -2096,10 +1935,9 @@ mod tests {
             q.pressure(290 * s, false, true, &outside),
             [PauseAct::Resume(10, "p10".into())]
         );
-        assert_eq!(
-            q.dispatch(291 * s, &Budget::plenty()).len(),
-            1,
-            "all resumed: new builds start"
+        assert!(
+            q.dispatch(291 * s, &Budget::plenty()).is_empty(),
+            "all resumed, but one build at a time: it waits for them"
         );
     }
 
@@ -2133,7 +1971,7 @@ mod tests {
             "no new build while held"
         );
         assert!(
-            q.plan(30 * min, &tight())
+            q.plan(30 * min)
                 .iter()
                 .any(|l| l.contains("paused for memory; waiting for room"))
         );
@@ -2149,7 +1987,12 @@ mod tests {
         assert!(q.hold, "a moment of room is not enough");
         q.pressure(33 * min, false, true, &[]);
         assert!(!q.hold);
-        assert_eq!(q.dispatch(33 * min, &Budget::plenty()).len(), 1);
+        assert!(
+            q.dispatch(33 * min, &Budget::plenty()).is_empty(),
+            "the hold ended, but one build at a time: it waits for p11"
+        );
+        q.running.clear();
+        assert_eq!(q.dispatch(34 * min, &Budget::plenty()).len(), 1);
     }
 
     #[test]
@@ -2493,31 +2336,6 @@ mod tests {
     }
 
     #[test]
-    fn beside_running_builds_only_memory_and_disk_count() {
-        // the coarse gate says memory 25 % free, but the budget holds the next build
-        let low_pct = Budget {
-            avail_mb: 20_000.0,
-            room: Err("memory 25% free (needs 30%)".into()),
-            space_ok: true,
-        };
-        let mut q = Queue::default();
-        running(&mut q, 4, 1, 0);
-        q.join(4, 2, "b|lintDebug", "b", 1, None);
-        assert_eq!(q.dispatch(2, &low_pct).len(), 1, "fits in memory: starts");
-        let mut q = Queue::default();
-        running(&mut q, 4, 1, 0);
-        q.join(4, 2, "b|lintDebug", "b", 1, None);
-        let no_disk = Budget {
-            space_ok: false,
-            ..low_pct
-        };
-        assert!(
-            q.dispatch(2, &no_disk).is_empty(),
-            "under 20 GB of disk: waits"
-        );
-    }
-
-    #[test]
     fn a_build_whose_pause_would_stop_nothing_is_never_marked_paused() {
         let mut q = Queue::default();
         running(&mut q, 2, 11, 0); // its daemon just ended, or a --no-daemon client
@@ -2567,7 +2385,7 @@ mod tests {
             1,
             "a paused hung build is not running: one build runs (the one-build rule)"
         );
-        let plan = p.plan(12 * s, &tight());
+        let plan = p.plan(12 * s);
         assert!(
             plan.iter()
                 .any(|l| l.starts_with("Paused: p21 (memory, hung)")),
@@ -2598,7 +2416,7 @@ mod tests {
         q.join(4, 30, "n|lintDebug", "n", 11_000, None);
         assert!(q.dispatch(12_000, &Budget::plenty()).is_empty());
         assert_eq!(q.held_for.as_deref(), Some("a build is paused for memory"));
-        let plan = q.plan(12_000, &tight());
+        let plan = q.plan(12_000);
         assert!(
             plan.iter().any(|l| l.contains("(after the memory pause)")),
             "{plan:?}"
@@ -2608,7 +2426,7 @@ mod tests {
         running(&mut p, 2, 11, 0); // 10 min (release)
         p.pressure(60_000, true, false, &[]);
         p.pressure(60_000 + 4 * 60_000, false, true, &[]); // resumed after 4 min
-        let line = &p.plan(6 * 60_000, &tight())[0];
+        let line = &p.plan(6 * 60_000)[0];
         assert!(
             line.contains(&format!("ends ~{}", clock(14 * 60_000))),
             "{line}"
@@ -2793,6 +2611,14 @@ mod tests {
             "not critical"
         );
         assert!(
+            hang_risk(&r(15, 5000.0), Some(&r(18, 5000.0))),
+            "15 % free and falling: pause before Critical"
+        );
+        assert!(
+            !hang_risk(&r(16, 5000.0), Some(&r(18, 5000.0))),
+            "16 %: not yet"
+        );
+        assert!(
             hang_risk(&r(30, 600.0), Some(&r(30, 650.0))),
             "swap room under 700 MB, falling"
         );
@@ -2873,7 +2699,7 @@ mod tests {
         let b = q.join(2, 2, "b", "b: bundleRelease", 1, None);
         q.join(3, 3, "c", "c: installDebug", 2, None);
         q.leave(b, 3);
-        let plan = q.plan(3, &tight());
+        let plan = q.plan(3);
         assert_eq!(plan.len(), 2);
         assert!(
             plan[0].starts_with("Building: a: assembleRelease · pid 1 · ends ~"),
@@ -2891,9 +2717,7 @@ mod tests {
     fn with_nothing_running_one_build_always_starts_beside_a_release_build_others_wait() {
         // at least one build is allowed when no release build runs
         let low = || Budget {
-            avail_mb: 0.0,
             room: Err("disk 16 GB free (needs 20 GB)".to_string()),
-            space_ok: false,
         };
         // (a) disk under 20 GB, nothing running, one waiting: it starts at once
         let mut q = Queue::default();
@@ -2925,11 +2749,11 @@ mod tests {
             "beside it: waits for room"
         );
         assert!(
-            q.plan(2_000, &low())
+            q.plan(2_000)
                 .iter()
                 .any(|l| l == "Waiting for room: disk 16 GB free (needs 20 GB)"),
             "{:?}",
-            q.plan(2_000, &low())
+            q.plan(2_000)
         );
         // it ends: the next one starts at once, low disk or not
         q.leave(1, 60_000);
@@ -2939,9 +2763,7 @@ mod tests {
     #[test]
     fn a_clean_passes_the_gate_but_a_build_beside_it_still_waits() {
         let low = || Budget {
-            avail_mb: 0.0,
             room: Err("disk 4 GB free (needs 20 GB)".to_string()),
-            space_ok: true,
         };
         let mut q = Queue::default();
         q.join(2, 1, "app|assembleRelease", "release", 0, None);
@@ -3016,7 +2838,7 @@ mod tests {
             "the next build takes the slot"
         );
         assert!(
-            q.plan(m * min, &tight())
+            q.plan(m * min)
                 .iter()
                 .any(|l| l.starts_with("Stalled: app: testDebugUnitTest · pid 7"))
         );
@@ -3124,9 +2946,9 @@ mod tests {
         assert!(q.shares(again), "the same daemon: GO at once");
         assert_eq!(q.waiting.len(), 1, "only the other daemon's build waits");
         assert!(
-            !q.plan(2, &tight()).iter().any(|l| l.contains("Next 2")),
+            !q.plan(2).iter().any(|l| l.contains("Next 2")),
             "{:?}",
-            q.plan(2, &tight())
+            q.plan(2)
         );
         // the first connection closes (or leaked and the slot moved on): the sharer keeps the slot
         q.leave(held, 10_000);
