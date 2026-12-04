@@ -313,12 +313,16 @@ pub fn decide(
             ));
         }
     }
-    if r.level() >= Level::Warn && procs.iter().any(|p| p.command.contains(MODEL_RUNNER)) {
+    // a working Gradle build needs the model's memory: unload it then too, not only at Warn
+    if (r.level() >= Level::Warn || !busy.is_empty())
+        && procs.iter().any(|p| p.command.contains(MODEL_RUNNER))
+    {
         acts.push(Act::Unload(format!(
-            "memory {:?}: {}% free, swap room {} MB",
+            "memory {:?}: {}% free, swap room {} MB, {} Gradle builds working",
             r.level(),
             r.free_pct,
-            r.swap_free_mb as u64
+            r.swap_free_mb as u64,
+            busy.len()
         )));
     }
     if r.swap_free_mb < LAST_RESORT_SWAP_MB {
@@ -1058,6 +1062,12 @@ mod tests {
         assert_eq!(run(at(40, 1200.0), one), ["unload"], "warn by swap room");
         assert_eq!(run(at(8, 9000.0), one), ["unload"], "critical");
         assert!(run(at(21, 9000.0), one).is_empty(), "ok: the model stays");
+        let with_build = [runner.clone(), daemon(60, 90.0)];
+        assert_eq!(
+            run(at(60, 9000.0), &with_build),
+            ["unload"],
+            "a Gradle build works: unload, memory ok or not"
+        );
         assert!(run(at(18, 9000.0), &[]).is_empty(), "no model loaded");
     }
 

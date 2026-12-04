@@ -12,7 +12,7 @@
 #   8. memory gate: a queued build waits for room before it starts, an IDE sync never waits
 #      (MAC_GUARD_ROOM_FILE stands in for this Mac's memory, so real memory never blocks the test)
 #   9. one daemon, an included build and the configuration cache: each build ends, the slot is free
-#  10. memory budget: two small builds run at once when they fit (MAC_GUARD_ROOM_FILE: `mem <MB>`)
+#  10. one build at a time: two small builds never run together, however much memory is free
 #  11. SIGTERM to the queue server resumes what it paused (a stand-in Gradle daemon)
 # Usage: tests/slot-test.sh   (GRADLE=/path/to/bin/gradle to pick a Gradle; default: newest wrapper)
 set -u
@@ -22,7 +22,7 @@ G=${GRADLE:-$(ls -d "$HOME"/.gradle/wrapper/dists/gradle-*-bin/*/gradle-*/bin/gr
 [ -x "$G" ] || { echo "no Gradle found; set GRADLE"; exit 2; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/mac-guard-slot-test.XXXXXX")
 export GRADLE_USER_HOME="$T/gradle-home" MAC_GUARD_DIR="$T/slot" MAC_GUARD_ROOM_FILE="$T/room"
-echo "mem 1000" > "$T/room"   # room, and memory for one build at a time (cases 1-8)
+echo "ok" > "$T/room"   # room (cases 1-8)
 # the queue: a headless mac-guard on this test's own socket
 (cd "$ROOT" && cargo build -q) || exit 2
 "$ROOT/target/debug/mac-guard" serve & SERVER=$!
@@ -160,7 +160,7 @@ echo "8. memory gate"
 echo "memory 10% free (test)" > "$T/room"
 run heavy1 g1.log assembleRelease & J1=$!; sleep 6
 run sync g2.log prepareKotlinBuildScriptModel
-opened=$(now); echo "mem 1000" > "$T/room"
+opened=$(now); echo "ok" > "$T/room"
 wait $J1
 [ "$(code g1.log)$(code g2.log)" = 00 ] && r=ok || r=no; check $r "both succeed"
 grep -q "mac-guard: queued behind low room (memory 10% free (test))" "$T/g1.log" && r=ok || r=no
@@ -208,17 +208,15 @@ sleep 1
 [ "$("$ROOT/target/debug/mac-guard" queue)" = "Build queue: empty" ] && r=ok || r=no
 check $r "nothing holds the slot after it either"
 
-echo "10. memory for two: two small builds run at once"
+echo "10. one build at a time: two small builds never run together"
 project small1 lintDebug
 project small2 lintDebug
-echo "mem 30000" > "$T/room"   # 30 GB for builds: two lint runs (2 GB each, 4 GB margin) fit
 run small1 m1.log lintDebug & J1=$!; sleep 1
 run small2 m2.log lintDebug
 wait $J1
 [ "$(code m1.log)$(code m2.log)" = 00 ] && r=ok || r=no; check $r "both succeed"
-apart m1.log m2.log && r=no || r=ok
-check $r "they ran at the same time"
-echo "mem 1000" > "$T/room"
+apart m1.log m2.log && r=ok || r=no
+check $r "they ran one after the other"
 
 echo "11. stopped by a signal: what it paused runs again"
 # a stand-in Gradle daemon (its command says GradleDaemon), stopped as a memory pause would, and
