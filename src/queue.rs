@@ -11,8 +11,11 @@
 //! 15 minutes of waiting moves a build up one), then the shorter estimate, then arrival. The
 //! estimate is the median time the same build held the slot in its last five runs (history.tsv),
 //! else 10 / 4 / 5 minutes by class; an estimate of 2 minutes or less makes a build quick.
+//! A class 3 or 4 build whose learned estimate is 10 minutes or less goes before a waiting release
+//! build (class 2), until that release build has aged one class.
 //!
-//! Memory: each build's peak memory (its daemon, workers and test JVMs) is measured and kept in
+//! Memory: each build's peak memory (its daemon, workers and test JVMs, as footprint like mem.tsv:
+//! RSS leaves out compressed and swapped pages, so it reads low under pressure) is measured and kept in
 //! history.tsv beside its time, for the plan. One build at a time: while any build runs (queued,
 //! a render, or a busy Gradle daemon outside the queue), the next waits, whatever the memory; with
 //! nothing running, the next starts at once (the disk and memory gates only explain the wait).
@@ -58,6 +61,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub const QUICK_S: u64 = 120;
+/// A class 3 or 4 build learned to take this long or less goes before a waiting release build.
+pub const SHORT_S: u64 = 600;
 pub const AGE_STEP_MS: u64 = 15 * 60 * 1000;
 pub const GATE_FREE_PCT: u32 = 30;
 /// The guard's "critical" swap line, on swap room (swap-file free plus disk above the reserve).
@@ -107,6 +112,8 @@ pub struct Entry {
     /// A release or bundle build (class 2 when it joined): only it may make others wait with
     /// nothing else running, and keep the memory pause from leaving none running.
     pub release: bool,
+    /// Class 3 or 4, learned to take SHORT_S or less: goes before a release build (a render never).
+    pub short: bool,
     pub key: String,
     pub build: String,
     /// Estimated seconds in the slot.
@@ -115,7 +122,7 @@ pub struct Entry {
     pub mem: f64,
     /// When it joined, or started (ms since 1970).
     pub since: u64,
-    /// While it runs: its memory now and its peak (MB), from the process tree.
+    /// While it runs: its memory now and its peak (MB), the footprint of its process tree.
     pub rss: f64,
     pub peak: f64,
     /// While it runs: its CPU readings (when, idle), the last STALL_IDLE_MS of them.
@@ -284,12 +291,13 @@ pub fn default_mem(key: &str) -> f64 {
 }
 
 /// Sort key of a waiting build at `now`.
-fn rank(e: &Entry, now: u64) -> (bool, u64, u64, u64, u64) {
-    let aged = e
-        .cls
-        .saturating_sub(now.saturating_sub(e.since) / AGE_STEP_MS);
+fn rank(e: &Entry, now: u64) -> (bool, u64, bool, u64, u64, u64) {
+    // a short build ranks as a release build and wins the tie; a release build that waited one
+    // AGE_STEP_MS is a class ahead, so new short builds cannot hold it back for ever
+    let base = if e.short { e.cls.min(2) } else { e.cls };
+    let aged = base.saturating_sub(now.saturating_sub(e.since) / AGE_STEP_MS);
     // renders go after every Gradle build, however long they waited
-    (is_render(&e.key), aged, e.est, e.since, e.id)
+    (is_render(&e.key), aged, !e.short, e.est, e.since, e.id)
 }
 
 fn median(runs: &[u64]) -> Option<u64> {
@@ -389,6 +397,7 @@ impl Queue {
     ) -> u64 {
         let known = self.known(key);
         let release = cls == 2;
+        let short = matches!(cls, 3 | 4) && known.is_some_and(|s| s > QUICK_S && s <= SHORT_S);
         let cls = if known.is_some_and(|s| s <= QUICK_S) {
             0
         } else {
@@ -400,6 +409,7 @@ impl Queue {
             pid,
             cls,
             release,
+            short,
             key: key.to_string(),
             build: build.to_string(),
             est: known.unwrap_or(default_est(cls)),
@@ -1384,6 +1394,15 @@ pub type Stopped = Arc<Mutex<HashMap<i32, Vec<i32>>>>;
 /// Set when the guard quits: the queue stops nothing more (it resumes everything then).
 pub static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Memory (MB) of `pid` and its descendants, as footprint (the way mem.tsv counts).
+pub fn tree_mb(pid: i32, procs: &[crate::guard::Proc]) -> f64 {
+    crate::guard::tree(pid, procs)
+        .iter()
+        .filter_map(|p| procs.iter().find(|x| x.pid == *p))
+        .map(crate::memlog::footprint_mb)
+        .sum()
+}
+
 /// One tick: readings, stalls, memory pauses, then the next builds. `stopped`: what the queue
 /// SIGSTOPped (root pid -> pids). `readings`: the last 30 s of memory readings. The queue's lock
 /// is held only to decide: `ps`, lsof, files and signals happen outside it.
@@ -1425,13 +1444,7 @@ fn tick(
         .collect();
     // the processes as they are now, right before deciding and signalling
     let procs = crate::guard::processes();
-    let rss = |pid: i32| -> f64 {
-        crate::guard::tree(pid, &procs)
-            .iter()
-            .filter_map(|p| procs.iter().find(|x| x.pid == *p))
-            .map(|p| p.rss_mb)
-            .sum()
-    };
+    let rss = |pid: i32| tree_mb(pid, &procs);
     let cpu = |pid: i32| procs.iter().find(|p| p.pid == pid).map(|p| p.cpu);
     let alive = |pid: i32| Some(procs.iter().any(|p| p.pid == pid));
     let can_pause = |pid: i32| pause_pids(pid, &procs).is_some();
@@ -2689,6 +2702,69 @@ mod tests {
         w.sort_by_key(|e| rank(e, later));
         let names: Vec<&str> = w.iter().map(|e| e.build.as_str()).collect();
         assert_eq!(names, ["bundle", "publish", "new release"]);
+    }
+
+    #[test]
+    fn a_learned_short_test_build_goes_before_a_waiting_release_build_but_not_for_ever() {
+        let mut q = Queue::default();
+        for k in ["app|testDebug", "app|lintDebug", "app|check", "render|clip"] {
+            q.history.insert(k.into(), vec![300, 300, 300]);
+        }
+        q.history.insert("app|longTest".into(), vec![900]);
+        let now = 10_000_000;
+        q.join(4, 1, "app|running", "running", now, None);
+        assert_eq!(first(q.dispatch(now, &tight())), Some(1));
+        q.join(2, 2, "app|assembleRelease", "release", now + 1, None);
+        q.join(3, 3, "app|unmeasured", "unmeasured", now + 2, None);
+        q.join(5, 4, "app|lintDebug", "low", now + 3, None);
+        q.join(4, 5, "render|clip", "render", now + 4, None);
+        q.join(3, 6, "app|longTest", "long", now + 5, None);
+        q.join(4, 7, "app|testDebug", "short", now + 6, None);
+        let order = |q: &Queue, at: u64| -> Vec<String> {
+            let mut w: Vec<&Entry> = q.waiting.iter().collect();
+            w.sort_by_key(|e| rank(e, at));
+            w.iter().map(|e| e.build.clone()).collect()
+        };
+        assert_eq!(
+            order(&q, now + 10),
+            ["short", "release", "unmeasured", "long", "low", "render"]
+        );
+        assert_eq!(
+            first(q.dispatch(now + 10, &tight())),
+            None,
+            "still one build at a time"
+        );
+        // the release build has waited one step: a short build that joins now goes after it
+        let later = now + AGE_STEP_MS + 10;
+        q.join(3, 8, "app|check", "new short", later, None);
+        assert_eq!(&order(&q, later)[..3], ["short", "release", "new short"]);
+        q.leave(1, later);
+        assert_eq!(
+            first(q.dispatch(later, &tight()))
+                .map(|_| q.running.first().unwrap().build.clone())
+                .as_deref(),
+            Some("short")
+        );
+    }
+
+    #[test]
+    fn a_build_s_memory_is_its_tree_s_footprint_not_its_rss() {
+        let me = std::process::id() as i32;
+        let procs = [crate::guard::Proc {
+            pid: me,
+            ppid: 1,
+            cpu: 0.0,
+            rss_mb: 0.5,
+            stopped: false,
+            command: "test".into(),
+        }];
+        let mb = tree_mb(me, &procs);
+        assert!(mb > 0.5, "read from the system, not from ps rss: {mb}");
+        // the footprint moves a little between two readings
+        assert!(
+            (mb - crate::memlog::footprint_mb(&procs[0])).abs() < 1.0,
+            "{mb}"
+        );
     }
 
     #[test]

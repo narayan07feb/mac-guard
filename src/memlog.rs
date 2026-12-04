@@ -52,7 +52,7 @@ pub fn group(p: &Proc) -> String {
 
 /// Memory as Activity Monitor counts it (footprint, with compressed pages); RSS when the
 /// process belongs to another user.
-fn footprint_mb(p: &Proc) -> f64 {
+pub(crate) fn footprint_mb(p: &Proc) -> f64 {
     let mut ri: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
     let rc = unsafe {
         libc::proc_pid_rusage(
