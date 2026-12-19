@@ -15,14 +15,16 @@ configuration is queued too) or, on a configuration-cache hit, before its first 
 the slot while its connection is open, so a build that ends, fails or crashes frees it. Order:
 quick builds (2 minutes or less), then `MAC_GUARD_PRIORITY=high`, release/bundle,
 install/device tests, others, low; then the shorter estimate, then arrival; every 15 minutes of
-waiting moves a build up one class. Estimates are the median of the last five runs
+waiting moves a build up one class. A device test or other build (not low) learned to take 10 minutes
+or less goes before a waiting release/bundle build, until that one has waited 15 minutes. Estimates are the median of the last five runs
 (`~/.mac-guard/history.tsv`). `mac-guard queue` and the menu show the plan with start and end
 times. Only an IDE sync (no tasks) and small admin tasks (help, tasks, clean) skip the queue. Memory gate: the
 next build takes a free slot only while the Mac has 30% memory, 0.7 GB swap room and 20 GB disk free
 (the plan shows "Waiting for room: ..."); after 20 minutes of waiting it starts anyway. One heavy
 build at a time: while a build runs (queued, a render, or a busy Gradle daemon outside the queue),
 the next one waits, however much memory is free; `mac-guard clean` runs at any time. Each build's
-peak memory is learned (history.tsv) and shown in the plan. The plan predicts each start ("starts ~HH:MM (after X ends, frees ~N GB)").
+peak memory is learned (history.tsv, as footprint like mem.tsv; RSS reads low when pages are
+compressed or swapped) and shown in the plan. The plan predicts each start ("starts ~HH:MM (after X ends, frees ~N GB)").
 When memory is critical or 15% free, and not getting better (two readings), the queue pauses the lowest-priority,
 newest build, a hung one included (SIGSTOP to its tree; the Kotlin daemon too when it is the only
 Gradle build, so an IDE sharing that daemon waits as well), one every 30 s, and resumes the oldest
